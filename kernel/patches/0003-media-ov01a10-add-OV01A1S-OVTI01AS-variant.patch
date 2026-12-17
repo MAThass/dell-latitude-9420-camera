@@ -1,0 +1,146 @@
+--- a/drivers/media/i2c/ov01a10.c
++++ b/drivers/media/i2c/ov01a10.c
+@@ -8,6 +8,7 @@
+ #include <linux/acpi.h>
+ #include <linux/bitfield.h>
+ #include <linux/clk.h>
++#include <linux/clk-provider.h> /* __clk_get_name() for the resources log */
+ #include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
+@@ -242,8 +243,20 @@
+ 	u8 format1_base_val;
+ 	bool invert_hflip_shift;
+ 	bool invert_vflip_shift;
++	/* variant specific writes applied after ov01a10_global_setting */
++	const struct reg_sequence *extra_regs;
++	int extra_regs_len;
+ };
+ 
++/* OV01A1S (RGB-IR) support, see ov01a1s_cfg below */
++static bool a1s_mono;
++module_param(a1s_mono, bool, 0444);
++MODULE_PARM_DESC(a1s_mono,
++		 "OV01A1S: report Y10 (monochrome) instead of SGRBG10 (default: bayer)");
++
++static const struct ov01a10_sensor_cfg ov01a1s_cfg;
++static const struct ov01a10_sensor_cfg ov01a1s_mono_cfg;
++
+ struct ov01a10 {
+ 	struct device *dev;
+ 	struct regmap *regmap;
+@@ -568,6 +581,17 @@
+ 		return ret;
+ 	}
+ 
++	if (ov01a10->cfg->extra_regs) {
++		ret = regmap_multi_reg_write(ov01a10->regmap,
++					     ov01a10->cfg->extra_regs,
++					     ov01a10->cfg->extra_regs_len);
++		if (ret) {
++			dev_err(ov01a10->dev, "failed to write %s registers\n",
++				ov01a10->cfg->model);
++			return ret;
++		}
++	}
++
+ 	ret = ov01a10_set_mode(ov01a10);
+ 	if (ret) {
+ 		dev_err(ov01a10->dev, "failed to set mode\n");
+@@ -860,6 +884,11 @@
+ 	if (ret)
+ 		return dev_err_probe(ov01a10->dev, ret, "getting regulators\n");
+ 
++	/* Log which power resources INT3472 provided (useful in bug reports) */
++	dev_info(ov01a10->dev, "resources: clk %s @ %lu Hz, reset gpio %s, powerdown gpio %s\n",
++		 __clk_get_name(ov01a10->clk) ?: "?", freq,
++		 ov01a10->reset ? "yes" : "NO", ov01a10->powerdown ? "yes" : "NO");
++
+ 	return 0;
+ }
+ 
+@@ -1000,6 +1029,11 @@
+ 	if (!cfg)
+ 		return -EINVAL;
+ 
++	if (cfg == &ov01a1s_cfg && a1s_mono)
++		cfg = &ov01a1s_mono_cfg;
++	dev_info(&client->dev, "sensor variant %s, bus format 0x%04x\n",
++		 cfg->model, cfg->bus_fmt);
++
+ 	ov01a10 = devm_kzalloc(&client->dev, sizeof(*ov01a10), GFP_KERNEL);
+ 	if (!ov01a10)
+ 		return -ENOMEM;
+@@ -1029,6 +1063,27 @@
+ 		return ret;
+ 
+ 	ret = ov01a10_identify_module(ov01a10);
++	if (ret && (cfg == &ov01a1s_cfg || cfg == &ov01a1s_mono_cfg)) {
++		/*
++		 * Behind an IVSC the sensor is powered by the IVSC firmware
++		 * (mei_ace switches it to the host shortly after the bridge
++		 * has built the graph), which may still be in progress.
++		 * Wait for it, then defer: mei_ace binding retriggers probing.
++		 */
++		int i;
++
++		for (i = 0; i < 20 && ret; i++) {
++			msleep(100);
++			ret = ov01a10_identify_module(ov01a10);
++		}
++		if (ret) {
++			ov01a10_power_off(&client->dev);
++			return dev_err_probe(&client->dev, -EPROBE_DEFER,
++					     "sensor not answering (%d), waiting for IVSC power\n",
++					     ret);
++		}
++		dev_info(&client->dev, "sensor answered after %d00 ms\n", i);
++	}
+ 	if (ret)
+ 		goto err_power_off;
+ 
+@@ -1110,9 +1165,44 @@
+ 	.format1_base_val = 0xa0,
+ };
+ 
++/*
++ * OV01A1S: ov01a10 variant with a 4x4 RGB-IR colour filter (Dell Latitude 9420).
++ * Register differences taken from Intel's out-of-tree ov01a1s.c
++ * (intel/ipu6-drivers). Its default FORMAT1 value is 0x88 = 0x80 base + the
++ * (inverted) hflip bit. Reporting SGRBG10 matches what Intel's driver did; the
++ * IR pixels then show up as wrong colours until userspace handles RGB-IR.
++ * Not upstream yet.
++ */
++static const struct reg_sequence ov01a1s_extra_regs[] = {
++	{0x3822, 0x03},
++	{0x373d, 0x24},
++	{0x4837, 0x14},
++};
++
++static const struct ov01a10_sensor_cfg ov01a1s_cfg = {
++	.model = "ov01a1s",
++	.bus_fmt = MEDIA_BUS_FMT_SGRBG10_1X10,
++	.pattern_size = 4, /* 4x4 RGB-IR */
++	.border_size = 0,
++	.format1_base_val = 0x80,
++	.extra_regs = ov01a1s_extra_regs,
++	.extra_regs_len = ARRAY_SIZE(ov01a1s_extra_regs),
++};
++
++static const struct ov01a10_sensor_cfg ov01a1s_mono_cfg = {
++	.model = "ov01a1s",
++	.bus_fmt = MEDIA_BUS_FMT_Y10_1X10,
++	.pattern_size = 4,
++	.border_size = 0,
++	.format1_base_val = 0x80,
++	.extra_regs = ov01a1s_extra_regs,
++	.extra_regs_len = ARRAY_SIZE(ov01a1s_extra_regs),
++};
++
+ static const struct acpi_device_id ov01a10_acpi_ids[] = {
+ 	{ "OVTI01A0", (uintptr_t)&ov01a10_cfg },
+ 	{ "OVTI01AB", (uintptr_t)&ov01a1b_cfg },
++	{ "OVTI01AS", (uintptr_t)&ov01a1s_cfg },
+ 	{ }
+ };
+ 

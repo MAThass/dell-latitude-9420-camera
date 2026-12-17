@@ -1,0 +1,41 @@
+# Everything the build scripts produce
+/build/
+
+# Kernel module build output (if built in place)
+*.o
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+.*.cmd
+.*.d
+*.symvers
+*.order
+.tmp_versions/
+*.dwo
+
+# RPM build trees and packages
+rpmbuild/
+*.rpm
+
+# Camera captures, logs and diagnostics: they can contain photos of people,
+# serial numbers, ACPI tables (MSDM holds the Windows product key) etc.
+results*/
+*.ppm
+*.bin
+*.raw
+*.png
+*.jpg
+*.log
+*.dat
+*.dsl
+dmesg*.txt
+acpi/
+
+# Python and editor leftovers
+__pycache__/
+*.pyc
+*.swp
+*~
+.vscode/
+.idea/

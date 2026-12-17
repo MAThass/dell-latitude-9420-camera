@@ -1,0 +1,94 @@
+# Build check against current Fedora packages.
+#
+# Every week (and on every push and pull request) the kernel modules are
+# built against the newest kernel-devel of Fedora (stable and rawhide), also
+# through DKMS, and Fedora's current libcamera is rebuilt with the RGB-IR
+# patch. A red run means a new kernel or libcamera needs the sources or the
+# patch updated.
+name: Build check
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1" # Mondays 06:00 UTC
+
+permissions:
+  contents: read
+
+jobs:
+  kernel-modules:
+    name: Kernel modules (Fedora ${{ matrix.fedora }})
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:${{ matrix.fedora }}
+    strategy:
+      fail-fast: false
+      matrix:
+        fedora: [latest, rawhide]
+    # rawhide is an early warning only, it must not mark the run as failed
+    continue-on-error: ${{ matrix.fedora == 'rawhide' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the newest kernel-devel and compilers
+        run: |
+          dnf -y --setopt=install_weak_deps=False install \
+            gcc make kernel-devel elfutils-libelf-devel bison flex \
+            openssl-devel perl-interpreter dwarves
+
+      - name: Build the modules
+        run: |
+          KVER=$(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' kernel-devel | sort -V | tail -1)
+          echo "Building for kernel $KVER"
+          bash scripts/build-modules.sh "$KVER"
+
+  dkms:
+    name: DKMS build (Fedora latest)
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dkms and the newest kernel-devel
+        run: |
+          dnf -y --setopt=install_weak_deps=False install \
+            dkms gcc make kernel-devel elfutils-libelf-devel bison flex \
+            openssl-devel perl-interpreter dwarves
+
+      - name: Build with dkms.conf
+        run: |
+          KVER=$(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' kernel-devel | sort -V | tail -1)
+          VER=$(sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' kernel/dkms.conf)
+          SRC=/usr/src/latitude9420-camera-$VER
+          mkdir -p "$SRC"
+          cp kernel/dkms.conf kernel/Kbuild "$SRC/"
+          cp -r kernel/ipu-bridge kernel/mei-vsc-hw kernel/ov01a10 "$SRC/"
+          dkms add -m latitude9420-camera -v "$VER"
+          dkms build -m latitude9420-camera -v "$VER" -k "$KVER" \
+            --kernelsourcedir "/usr/src/kernels/$KVER" ||
+            { cat /var/lib/dkms/latitude9420-camera/"$VER"/build/make.log; exit 1; }
+          find /var/lib/dkms/latitude9420-camera -name '*.ko*'
+
+  libcamera:
+    name: libcamera package (Fedora latest)
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the RPM build tools
+        run: dnf -y --setopt=install_weak_deps=False install rpm-build dnf-plugins-core python3
+
+      - name: Download Fedora's libcamera source package
+        run: |
+          mkdir -p /tmp/srpm
+          cd /tmp/srpm
+          dnf download --source libcamera
+          ls -l /tmp/srpm
+
+      - name: Install the build dependencies
+        run: dnf -y builddep /tmp/srpm/libcamera-*.src.rpm
+
+      - name: Build libcamera with the RGB-IR patch
+        run: bash scripts/build-libcamera-rpm.sh /tmp/srpm/libcamera-*.src.rpm

@@ -1,0 +1,896 @@
+diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+index 5518709..72d2eda 100644
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -11,6 +11,8 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
++#include <array>
+ #include <stdint.h>
+ #include <vector>
+ 
+@@ -52,6 +54,19 @@ public:
+ 
+ 	const Size &patternSize() { return patternSize_; }
+ 
++	/*
++	 * RGB-IR 4x4 colour filter (OV01A1S): rows GRGB / IGIG / GBGR / IGIG.
++	 * Must be set before configure().
++	 */
++	/* irCoefQ8: IR leakage of the R, G and B pixels, 8.8 fixed point */
++	void setRgbIr(bool enable, const std::array<unsigned int, 3> &irCoefQ8)
++	{
++		rgbIr_ = enable;
++		/* Q8, at most 4.0: keeps the IR products far from int overflow */
++		for (unsigned int i = 0; i < 3; i++)
++			irCoefQ8_[i] = std::min(irCoefQ8[i], 1024u);
++	}
++
+ 	int configure(const StreamConfiguration &inputCfg, unsigned int statsBufferCount = 1);
+ 	void setWindow(const Rectangle &window);
+ 	void startFrame(uint32_t frame);
+@@ -102,6 +117,10 @@ private:
+ 	void statsBGGR12PLine0(const uint8_t *src[], SwIspStats &stats);
+ 	void statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats);
+ 
++	/* RGB-IR 4x4, 10 bpp unpacked */
++	void statsRgbIr10Line0(const uint8_t *src[], SwIspStats &stats);
++	void statsRgbIr10Line2(const uint8_t *src[], SwIspStats &stats);
++
+ 	void processBayerFrame2(MappedFrameBuffer &in);
+ 
+ 	processFrameFn processFrame_;
+@@ -121,6 +140,9 @@ private:
+ 	unsigned int stride_;
+ 	unsigned int sumShift_;
+ 
++	bool rgbIr_ = false;
++	std::array<unsigned int, 3> irCoefQ8_ = { 72, 82, 61 };
++
+ 	std::vector<SwIspStats> stats_;
+ 	SharedMemObject<SwIspStats> sharedStats_;
+ 	Benchmark bench_;
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index 9457d62..dc65e20 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -676,6 +676,11 @@ public:
+ 	}
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("ov01a10", CameraSensorHelperOv01a10)
++/* Same die with an RGB-IR colour filter: identical gain model and black level */
++class CameraSensorHelperOv01a1s : public CameraSensorHelperOv01a10
++{
++};
++REGISTER_CAMERA_SENSOR_HELPER("ov01a1s", CameraSensorHelperOv01a1s)
+ 
+ class CameraSensorHelperOv08x40 : public CameraSensorHelper
+ {
+diff --git a/src/ipa/simple/algorithms/adjust.cpp b/src/ipa/simple/algorithms/adjust.cpp
+index 8bf39c4..c4d492a 100644
+--- a/src/ipa/simple/algorithms/adjust.cpp
++++ b/src/ipa/simple/algorithms/adjust.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "adjust.h"
+ 
++#include <algorithm>
++
+ #include <libcamera/base/log.h>
+ #include <libcamera/base/utils.h>
+ 
+@@ -24,12 +26,17 @@ constexpr float kDefaultSaturation = 1.0f;
+ 
+ LOG_DEFINE_CATEGORY(IPASoftAdjust)
+ 
+-int Adjust::init(IPAContext &context, [[maybe_unused]] const ValueNode &tuningData)
++int Adjust::init(IPAContext &context, const ValueNode &tuningData)
+ {
++	/* Optional per-sensor default contrast, e.g. for noisy small sensors */
++	defaultContrast_ = tuningData["contrast"].get<float>();
++	if (defaultContrast_)
++		defaultContrast_ = std::clamp(*defaultContrast_, 0.0f, 2.0f);
++
+ 	context.ctrlMap[&controls::Gamma] =
+ 		ControlInfo(0.1f, 10.0f, kDefaultGamma);
+ 	context.ctrlMap[&controls::Contrast] =
+-		ControlInfo(0.0f, 2.0f, kDefaultContrast);
++		ControlInfo(0.0f, 2.0f, defaultContrast_.value_or(kDefaultContrast));
+ 	if (context.ccmEnabled)
+ 		context.ctrlMap[&controls::Saturation] =
+ 			ControlInfo(0.0f, 2.0f, kDefaultSaturation);
+@@ -40,7 +47,7 @@ int Adjust::configure(IPAContext &context,
+ 		      [[maybe_unused]] const IPAConfigInfo &configInfo)
+ {
+ 	context.activeState.knobs.gamma = kDefaultGamma;
+-	context.activeState.knobs.contrast = std::optional<float>();
++	context.activeState.knobs.contrast = defaultContrast_;
+ 	context.activeState.knobs.saturation = std::optional<float>();
+ 
+ 	return 0;
+diff --git a/src/ipa/simple/algorithms/adjust.h b/src/ipa/simple/algorithms/adjust.h
+index 49c1f26..ff8c2ca 100644
+--- a/src/ipa/simple/algorithms/adjust.h
++++ b/src/ipa/simple/algorithms/adjust.h
+@@ -7,6 +7,8 @@
+ 
+ #pragma once
+ 
++#include <optional>
++
+ #include "libcamera/internal/matrix.h"
+ 
+ #include <libipa/interpolator.h>
+@@ -43,6 +45,9 @@ public:
+ 
+ private:
+ 	void applySaturation(Matrix<float, 3, 3> &ccm, float saturation);
++
++	/* Default contrast from the tuning file, unset when not given */
++	std::optional<float> defaultContrast_;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/data/meson.build b/src/ipa/simple/data/meson.build
+index 92795ee..c5401a5 100644
+--- a/src/ipa/simple/data/meson.build
++++ b/src/ipa/simple/data/meson.build
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: CC0-1.0
+ 
+ conf_files = files([
++    'ov01a1s.yaml',
+     'uncalibrated.yaml',
+ ])
+ 
+diff --git a/src/ipa/simple/data/ov01a1s.yaml b/src/ipa/simple/data/ov01a1s.yaml
+new file mode 100644
+index 0000000..9cad314
+--- /dev/null
++++ b/src/ipa/simple/data/ov01a1s.yaml
+@@ -0,0 +1,15 @@
++# SPDX-License-Identifier: CC0-1.0
++#
++# OmniVision OV01A1S (RGB-IR 4x4), Dell Latitude 9420.
++# Small, noisy sensor that often runs at high gain: a mild S-curve keeps the
++# blacks from looking grey and washed out.
++%YAML 1.1
++---
++version: 1
++algorithms:
++  - BlackLevel:
++  - Awb:
++  - Adjust:
++      contrast: 1.25
++  - Agc:
++...
+diff --git a/src/libcamera/sensor/camera_sensor_properties.cpp b/src/libcamera/sensor/camera_sensor_properties.cpp
+index 2804315..2fc7fdd 100644
+--- a/src/libcamera/sensor/camera_sensor_properties.cpp
++++ b/src/libcamera/sensor/camera_sensor_properties.cpp
+@@ -335,6 +335,14 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 				.hblankDelay = 3
+ 			},
+ 		} },
++		{ "ov01a1s", {
++			/* OV01A10 RGB-IR variant (Dell Latitude 9420), 1.12um pixels */
++			.unitCellSize = { 1120, 1120 },
++			.testPatternModes = {
++				{ controls::draft::TestPatternModeOff, 0 },
++			},
++			.sensorDelays = { },
++		} },
+ 		{ "ov2685", {
+ 			.unitCellSize = { 1750, 1750 },
+ 			.testPatternModes = {
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+index 49382b4..ff24e55 100644
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -13,12 +13,14 @@
+ 
+ #include <algorithm>
+ #include <stdlib.h>
++#include <string>
+ #include <sys/ioctl.h>
+ #include <utility>
+ 
+ #include <linux/dma-buf.h>
+ 
+ #include <libcamera/base/thread.h>
++#include <libcamera/base/utils.h>
+ 
+ #include <libcamera/formats.h>
+ 
+@@ -423,12 +425,270 @@ void DebayerCpu::debayer12P_RGRG_BGR888(uint8_t *dst, const uint8_t *src[])
+ 	}
+ }
+ 
++/*
++ * RGB-IR 4x4 (OV01A1S). The colour filter repeats every 4x4 pixels:
++ *
++ *   row 0: G R G B
++ *   row 1: I G I G
++ *   row 2: G B G R
++ *   row 3: I G I G
++ *
++ * Every pixel is interpolated from its 5x5 neighbourhood (src[0..4] are lines
++ * y-2 .. y+2). The colour pixels also see infrared (there is no IR-cut
++ * filter), so the IR estimate above black is subtracted from R, G and B. The
++ * black level itself is kept: the lookup tables remove it afterwards.
++ * Saturated areas are left white, subtracting IR there would make them dark.
++ *
++ * Row 3 is row 1 with the lines above and below swapped; row 2 is row 0 with
++ * red and blue swapped.
++ */
++static constexpr int kRgbIrSaturated10 = 1000;
++
++/*
++ * Remove the IR leaking into a colour pixel. Both values include the black
++ * level; ir is the IR pixel estimate. At most 3/4 of the colour signal is
++ * removed, so strongly IR-lit areas keep some signal instead of turning into
++ * amplified noise.
++ */
++static inline int rgbIrSubtract(int value, int irAbove, int coefQ8, int black)
++{
++	const int sub = irAbove * coefQ8 / 256;
++	const int maxSub = std::max(value - black, 0) * 3 / 4;
++	return value - std::min(sub, maxSub);
++}
++
++#define RGBIR_DECLARE_SRC_POINTERS                       \
++	const uint16_t *p2 = (const uint16_t *)src[0];   \
++	const uint16_t *p1 = (const uint16_t *)src[1];   \
++	const uint16_t *c = (const uint16_t *)src[2];    \
++	const uint16_t *n1 = (const uint16_t *)src[3];   \
++	const uint16_t *n2 = (const uint16_t *)src[4];   \
++	const bool swapRB = swapRedBlueGains_;           \
++	const int irBlack = rgbIrBlack_;                 \
++	const int irCoefR = static_cast<int>(irCoefQ8_[0]); \
++	const int irCoefG = static_cast<int>(irCoefQ8_[1]); \
++	const int irCoefB = static_cast<int>(irCoefQ8_[2]); \
++	(void)p2;                                        \
++	(void)n2;
++
++/*
++ * Below this level of green (10-bit units above black) the colour difference
++ * is faded out: in the darkest areas it is mostly sensor noise, which shows
++ * up as red, green and blue speckles at high gain.
++ */
++static constexpr int kRgbIrChromaFade10 = 32;
++
++/*
++ * Per group of 4 output pixels: average R, B, G and IR over the 6x5 window
++ * (ra, ba, ga, ia, from the generated code), subtract the IR and keep the
++ * colour differences R-G and B-G. Each pixel then gets its own green (full
++ * resolution detail) plus the group's colour differences.
++ */
++/*
++ * Temporal noise reduction: a change smaller than the noise threshold is
++ * averaged with the previous frame (new value weighted 1 / 2^shift), a change
++ * of more than twice the threshold is taken as motion and passed through, in
++ * between half of the change is applied. Noise flicker is damped while moving
++ * edges do not smear.
++ */
++static inline int rgbIrTemporal(int prev, int cur, int thr, int shift)
++{
++	const int d = cur - prev;
++	const int ad = std::abs(d);
++	if (ad > 2 * thr)
++		return cur;
++	if (ad > thr)
++		return prev + d / 2;
++	return prev + d / (1 << shift);
++}
++
++/* 10-bit units; luma noise grows with the signal (shot noise) */
++static constexpr int kRgbIrTnrChromaThr = 48;
++static constexpr int kRgbIrTnrChromaShift = 2;
++static constexpr int kRgbIrTnrLumaThr = 24;
++static constexpr int kRgbIrTnrLumaShift = 1;
++static constexpr int kRgbIrTnrGroupShift = 2;
++
++#define RGBIR_TNR_ROW                                                             \
++	const bool tnr = tnrEnabled_ && !tnrLuma_.empty();                        \
++	const bool tnrValid = tnr && tnrValid_;                                   \
++	int16_t *tnrL = nullptr;                                                  \
++	int16_t *tnrC = nullptr;                                                  \
++	if (tnr) {                                                                \
++		const size_t row = (dst - tnrOutBase_) / outputConfig_.stride;    \
++		tnrL = tnrLuma_.data() + row * window_.width;                     \
++		tnrC = tnrChroma_.data() + row * (window_.width / 4) * 3;         \
++	}                                                                         \
++	unsigned int tnrMoving = 0;
++
++#define RGBIR_GROUP_CHROMA                                                        \
++	const bool groupSat = std::max({ ra, ga, ba }) >= kRgbIrSaturated10;      \
++	const int irAbove = std::max(ia - irBlack, 0);                            \
++	const int gs_ = rgbIrSubtract(ga, irAbove, irCoefG, irBlack);             \
++	int dR = rgbIrSubtract(ra, irAbove, irCoefR, irBlack) - gs_;              \
++	int dB = rgbIrSubtract(ba, irAbove, irCoefB, irBlack) - gs_;              \
++	{                                                                         \
++		const int gAbove = std::max(gs_ - irBlack, 0);                    \
++		if (gAbove < kRgbIrChromaFade10) {                                \
++			dR = dR * gAbove / kRgbIrChromaFade10;                    \
++			dB = dB * gAbove / kRgbIrChromaFade10;                    \
++		}                                                                 \
++	}                                                                         \
++	/*                                                                        \
++	 * Motion: the group's green average (6 samples, little noise) is        \
++	 * compared with its filtered value from earlier frames. Comparing with  \
++	 * the filtered value catches slow changes too, so no colour trail stays \
++	 * behind a moving hand. A moving group takes the new values directly.   \
++	 */                                                                       \
++	bool moving = !tnrValid || groupSat;                                      \
++	if (tnr) {                                                                \
++		int16_t *cs_ = tnrC + (x0 / 4) * 3;                               \
++		if (!moving) {                                                    \
++			const int motionThr = tnrMotionThr_ +                     \
++					      std::max(ga - irBlack, 0) / 16;     \
++			moving = std::abs(ga - cs_[2]) > motionThr;               \
++		}                                                                 \
++		if (moving) {                                                     \
++			cs_[2] = std::min(ga, 1023);                              \
++			tnrMoving++;                                              \
++		} else {                                                          \
++			cs_[2] += (ga - cs_[2]) / (1 << kRgbIrTnrGroupShift);    \
++		}                                                                 \
++		if (!moving) {                                                    \
++			dR = rgbIrTemporal(cs_[0], dR, kRgbIrTnrChromaThr,        \
++					   kRgbIrTnrChromaShift);                 \
++			dB = rgbIrTemporal(cs_[1], dB, kRgbIrTnrChromaThr,        \
++					   kRgbIrTnrChromaShift);                 \
++		}                                                                 \
++		cs_[0] = std::clamp(dR, -1023, 1023);                             \
++		cs_[1] = std::clamp(dB, -1023, 1023);                             \
++	}
++
++#define RGBIR_STORE_G(gv)                                                         \
++	{                                                                         \
++		const int gp_ = (gv);                                             \
++		int r_, g_, b_;                                                   \
++		if (groupSat || gp_ >= kRgbIrSaturated10) {                       \
++			r_ = g_ = b_ = 1023;                                      \
++		} else {                                                          \
++			g_ = rgbIrSubtract(gp_, irAbove, irCoefG, irBlack);       \
++			if (!moving)                                              \
++				g_ = rgbIrTemporal(tnrL[x], g_,                   \
++						   kRgbIrTnrLumaThr +             \
++							   std::max(g_ - irBlack, 0) / 8, \
++						   kRgbIrTnrLumaShift);           \
++			r_ = g_ + dR;                                             \
++			b_ = g_ + dB;                                             \
++		}                                                                 \
++		if (tnr)                                                          \
++			tnrL[x] = static_cast<int16_t>(g_);                       \
++		r_ = std::clamp(r_, 0, 1023) >> 2;                                \
++		g_ = std::clamp(g_, 0, 1023) >> 2;                                \
++		b_ = std::clamp(b_, 0, 1023) >> 2;                                \
++		if (swapRB)                                                       \
++			std::swap(r_, b_);                                        \
++		STORE_PIXEL(b_, g_, r_)                                           \
++	}
++
++/* row 0 (GRGB): samples {'R': 5, 'B': 4, 'I': 6, 'G': 6} */
++template<bool addAlphaByte, bool ccmEnabled>
++void DebayerCpu::debayerRgbIr10_GRGB(uint8_t *dst, const uint8_t *src[])
++{
++	RGBIR_DECLARE_SRC_POINTERS
++	RGBIR_TNR_ROW
++
++	for (int x = 0; x < (int)window_.width;) {
++		const int x0 = x;
++		const int ra = (p2[x0 - 1] + p2[x0 + 3] + c[x0 + 1] + n2[x0 - 1] + n2[x0 + 3]) / 5;
++		const int ba = (p2[x0 + 1] + c[x0 - 1] + c[x0 + 3] + n2[x0 + 1]) / 4;
++		const int ia = (p1[x0 + 0] + p1[x0 + 2] + p1[x0 + 4] + n1[x0 + 0] + n1[x0 + 2] + n1[x0 + 4]) / 6;
++		const int ga = (p1[x0 + 1] + p1[x0 + 3] + c[x0 + 0] + c[x0 + 2] + n1[x0 + 1] + n1[x0 + 3]) / 6;
++		RGBIR_GROUP_CHROMA
++		RGBIR_STORE_G(c[x0 + 0])
++		RGBIR_STORE_G((c[x0 + 0] + c[x0 + 2] + p1[x0 + 1] + n1[x0 + 1]) / 4)
++		RGBIR_STORE_G(c[x0 + 2])
++		RGBIR_STORE_G((c[x0 + 2] + c[x0 + 4] + p1[x0 + 3] + n1[x0 + 3]) / 4)
++	}
++	if (tnrMoving)
++		tnrMovingGroups_ += tnrMoving;
++}
++
++/* row 1 (IGIG): samples {'R': 3, 'B': 3, 'I': 9, 'G': 6} */
++template<bool addAlphaByte, bool ccmEnabled>
++void DebayerCpu::debayerRgbIr10_IGIG1(uint8_t *dst, const uint8_t *src[])
++{
++	RGBIR_DECLARE_SRC_POINTERS
++	RGBIR_TNR_ROW
++
++	for (int x = 0; x < (int)window_.width;) {
++		const int x0 = x;
++		const int ra = (p1[x0 + 1] + n1[x0 - 1] + n1[x0 + 3]) / 3;
++		const int ba = (p1[x0 - 1] + p1[x0 + 3] + n1[x0 + 1]) / 3;
++		const int ia = (p2[x0 + 0] + p2[x0 + 2] + p2[x0 + 4] + c[x0 + 0] + c[x0 + 2] + c[x0 + 4] + n2[x0 + 0] + n2[x0 + 2] + n2[x0 + 4]) / 9;
++		const int ga = (p1[x0 + 0] + p1[x0 + 2] + c[x0 + 1] + c[x0 + 3] + n1[x0 + 0] + n1[x0 + 2]) / 6;
++		RGBIR_GROUP_CHROMA
++		RGBIR_STORE_G((c[x0 - 1] + c[x0 + 1] + p1[x0 + 0] + n1[x0 + 0]) / 4)
++		RGBIR_STORE_G(c[x0 + 1])
++		RGBIR_STORE_G((c[x0 + 1] + c[x0 + 3] + p1[x0 + 2] + n1[x0 + 2]) / 4)
++		RGBIR_STORE_G(c[x0 + 3])
++	}
++	if (tnrMoving)
++		tnrMovingGroups_ += tnrMoving;
++}
++
++/* row 2 (GBGR): samples {'R': 4, 'B': 5, 'I': 6, 'G': 6} */
++template<bool addAlphaByte, bool ccmEnabled>
++void DebayerCpu::debayerRgbIr10_GBGR(uint8_t *dst, const uint8_t *src[])
++{
++	RGBIR_DECLARE_SRC_POINTERS
++	RGBIR_TNR_ROW
++
++	for (int x = 0; x < (int)window_.width;) {
++		const int x0 = x;
++		const int ra = (p2[x0 + 1] + c[x0 - 1] + c[x0 + 3] + n2[x0 + 1]) / 4;
++		const int ba = (p2[x0 - 1] + p2[x0 + 3] + c[x0 + 1] + n2[x0 - 1] + n2[x0 + 3]) / 5;
++		const int ia = (p1[x0 + 0] + p1[x0 + 2] + p1[x0 + 4] + n1[x0 + 0] + n1[x0 + 2] + n1[x0 + 4]) / 6;
++		const int ga = (p1[x0 + 1] + p1[x0 + 3] + c[x0 + 0] + c[x0 + 2] + n1[x0 + 1] + n1[x0 + 3]) / 6;
++		RGBIR_GROUP_CHROMA
++		RGBIR_STORE_G(c[x0 + 0])
++		RGBIR_STORE_G((c[x0 + 0] + c[x0 + 2] + p1[x0 + 1] + n1[x0 + 1]) / 4)
++		RGBIR_STORE_G(c[x0 + 2])
++		RGBIR_STORE_G((c[x0 + 2] + c[x0 + 4] + p1[x0 + 3] + n1[x0 + 3]) / 4)
++	}
++	if (tnrMoving)
++		tnrMovingGroups_ += tnrMoving;
++}
++
++/* row 3 (IGIG): samples {'R': 3, 'B': 3, 'I': 9, 'G': 6} */
++template<bool addAlphaByte, bool ccmEnabled>
++void DebayerCpu::debayerRgbIr10_IGIG3(uint8_t *dst, const uint8_t *src[])
++{
++	RGBIR_DECLARE_SRC_POINTERS
++	RGBIR_TNR_ROW
++
++	for (int x = 0; x < (int)window_.width;) {
++		const int x0 = x;
++		const int ra = (p1[x0 - 1] + p1[x0 + 3] + n1[x0 + 1]) / 3;
++		const int ba = (p1[x0 + 1] + n1[x0 - 1] + n1[x0 + 3]) / 3;
++		const int ia = (p2[x0 + 0] + p2[x0 + 2] + p2[x0 + 4] + c[x0 + 0] + c[x0 + 2] + c[x0 + 4] + n2[x0 + 0] + n2[x0 + 2] + n2[x0 + 4]) / 9;
++		const int ga = (p1[x0 + 0] + p1[x0 + 2] + c[x0 + 1] + c[x0 + 3] + n1[x0 + 0] + n1[x0 + 2]) / 6;
++		RGBIR_GROUP_CHROMA
++		RGBIR_STORE_G((c[x0 - 1] + c[x0 + 1] + p1[x0 + 0] + n1[x0 + 0]) / 4)
++		RGBIR_STORE_G(c[x0 + 1])
++		RGBIR_STORE_G((c[x0 + 1] + c[x0 + 3] + p1[x0 + 2] + n1[x0 + 2]) / 4)
++		RGBIR_STORE_G(c[x0 + 3])
++	}
++	if (tnrMoving)
++		tnrMovingGroups_ += tnrMoving;
++}
++
++
+ /*
+  * Setup the Debayer object according to the passed in parameters.
+  * Return 0 on success, a negative errno value on failure
+  * (unsupported parameters).
+  */
+-int DebayerCpu::getInputConfig(PixelFormat inputFormat, DebayerInputConfig &config)
++int DebayerCpu::getInputConfig(PixelFormat inputFormat, DebayerInputConfig &config) const
+ {
+ 	BayerFormat bayerFormat =
+ 		BayerFormat::fromPixelFormat(inputFormat);
+@@ -439,6 +699,22 @@ int DebayerCpu::getInputConfig(PixelFormat inputFormat, DebayerInputConfig &conf
+ 						   formats::XBGR8888,
+ 						   formats::ABGR8888 };
+ 
++	if (rgbIr_) {
++		if (bayerFormat.bitDepth == 10 &&
++		    bayerFormat.packing == BayerFormat::Packing::None) {
++			config.bpp = 16;
++			config.patternSize.width = 4;
++			config.patternSize.height = 4;
++			config.outputFormats = outputFormats;
++			return 0;
++		}
++
++		LOG(Debayer, Info)
++			<< "RGB-IR: unsupported input format " << inputFormat;
++		return -EINVAL;
++	}
++
++
+ 	if ((bayerFormat.bitDepth == 8 || bayerFormat.bitDepth == 10 || bayerFormat.bitDepth == 12) &&
+ 	    bayerFormat.packing == BayerFormat::Packing::None &&
+ 	    isStandardBayerOrder(bayerFormat.order)) {
+@@ -518,6 +794,11 @@ int DebayerCpu::setupStandardBayerOrder(BayerFormat::Order order)
+ 	return 0;
+ }
+ 
++#define DEBAYER_METHOD(method)                                                                                   \
++	(addAlphaByte                                                                                            \
++		 ? (ccmEnabled ? &DebayerCpu::method<true, true> : &DebayerCpu::method<true, false>)             \
++		 : (ccmEnabled ? &DebayerCpu::method<false, true> : &DebayerCpu::method<false, false>))
++
+ #define SET_DEBAYER_METHODS(method0, method1)                                                                        \
+ 	debayer0_ = addAlphaByte                                                                                     \
+ 			    ? (ccmEnabled ? &DebayerCpu::method0<true, true> : &DebayerCpu::method0<true, false>)    \
+@@ -578,6 +859,27 @@ int DebayerCpu::setDebayerFunctions(PixelFormat inputFormat,
+ 		return invalidFmt();
+ 	}
+ 
++	if (rgbIr_) {
++		if (bayerFormat.bitDepth != 10 ||
++		    bayerFormat.packing != BayerFormat::Packing::None)
++			return invalidFmt();
++
++		/*
++		 * The 4x4 pattern is fixed, the Bayer order reported by the
++		 * sensor is ignored. swapRedBlueGains_ (set above for BGR
++		 * outputs) makes the functions swap red and blue.
++		 */
++		debayer0_ = DEBAYER_METHOD(debayerRgbIr10_GRGB);
++		debayer1_ = DEBAYER_METHOD(debayerRgbIr10_IGIG1);
++		debayer2_ = DEBAYER_METHOD(debayerRgbIr10_GBGR);
++		debayer3_ = DEBAYER_METHOD(debayerRgbIr10_IGIG3);
++		LOG(Debayer, Info)
++			<< "RGB-IR 4x4 debayer, IR coefficients R/G/B "
++			<< irCoefQ8_[0] / 256.0 << "/" << irCoefQ8_[1] / 256.0
++			<< "/" << irCoefQ8_[2] / 256.0;
++		return 0;
++	}
++
+ 	if ((bayerFormat.bitDepth == 8 || bayerFormat.bitDepth == 10 || bayerFormat.bitDepth == 12) &&
+ 	    bayerFormat.packing == BayerFormat::Packing::None &&
+ 	    isStandardBayerOrder(bayerFormat.order)) {
+@@ -710,6 +1012,24 @@ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
+ 	 */
+ 	stats_->setWindow(Rectangle(window_.size()));
+ 
++	tnrValid_ = false;
++	tnrLuma_.clear();
++	tnrChroma_.clear();
++	if (rgbIr_) {
++		if (const char *env = utils::secure_getenv("LIBCAMERA_SOFTISP_TNR"))
++			tnrEnabled_ = std::string(env) != "0";
++		if (tnrEnabled_) {
++			tnrLuma_.resize(window_.width * window_.height);
++			tnrChroma_.resize((window_.width / 4) * 3 * window_.height);
++			if (const char *m = utils::secure_getenv("LIBCAMERA_SOFTISP_TNR_MOTION"))
++				tnrMotionThr_ = std::clamp(atoi(m), 0, 1023);
++		}
++		LOG(Debayer, Info)
++			<< "RGB-IR temporal noise reduction "
++			<< (tnrEnabled_ ? "on" : "off (LIBCAMERA_SOFTISP_TNR=0)")
++			<< ", motion threshold " << tnrMotionThr_;
++	}
++
+ 	unsigned int yStart = 0;
+ 	unsigned int linesPerThread = (window_.height / threads_.size()) &
+ 				      ~(inputConfig_.patternSize.height - 1);
+@@ -1055,6 +1375,8 @@ void DebayerCpu::updateLookupTables(const DebayerParams &params)
+ 		}
+ 	}
+ 
++	rgbIrBlack_ = static_cast<int>(params.blackLevel.g() * 1024.0f);
++
+ 	LOG(Debayer, Debug)
+ 		<< "Debayer parameters: blackLevel=" << params.blackLevel
+ 		<< "; gamma=" << params.gamma
+@@ -1095,6 +1417,8 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	workPending_ = (1 << threads_.size()) - 1;
+ 	workPendingMutex_.unlock();
+ 
++	tnrOutBase_ = out.planes()[0].data();
++
+ 	for (auto &thread : threads_)
+ 		thread->invokeMethod(&DebayerCpuThread::process,
+ 				     ConnectionTypeQueued, frame,
+@@ -1108,6 +1432,14 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	}
+ 
+ 	metadata.planes()[0].bytesused = out.planes()[0].size();
++	tnrValid_ = rgbIr_ && tnrEnabled_;
++	if (tnrValid_ && frame % 30 == 0) {
++		const unsigned int groups = (window_.width / 4) * window_.height;
++		LOG(Debayer, Debug)
++			<< "TNR moving groups " << tnrMovingGroups_ * 100 / groups
++			<< "% (frame " << frame << ")";
++	}
++	tnrMovingGroups_ = 0;
+ 
+ 	dmaSyncers.clear();
+ 
+@@ -1126,6 +1458,8 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 
+ int DebayerCpu::start()
+ {
++	tnrValid_ = false;
++
+ 	for (auto &thread : threads_)
+ 		thread->start();
+ 
+diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_isp/debayer_cpu.h
+index 5281c65..168580a 100644
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -11,6 +11,8 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
++#include <atomic>
+ #include <memory>
+ #include <stdint.h>
+ #include <vector>
+@@ -48,6 +50,19 @@ public:
+ 	SizeRange sizes(PixelFormat inputFormat, const Size &inputSize) override;
+ 	const SharedFD &getStatsFD() override { return stats_->getStatsFD(); }
+ 
++	/*
++	 * RGB-IR 4x4 colour filter (OV01A1S): rows GRGB / IGIG / GBGR / IGIG.
++	 * Must be set before the first format query.
++	 */
++	/* irCoefQ8: IR leakage of the R, G and B pixels, 8.8 fixed point */
++	void setRgbIr(bool enable, const std::array<unsigned int, 3> &irCoefQ8)
++	{
++		rgbIr_ = enable;
++		/* Q8, at most 4.0: keeps the IR products far from int overflow */
++		for (unsigned int i = 0; i < 3; i++)
++			irCoefQ8_[i] = std::min(irCoefQ8[i], 1024u);
++	}
++
+ private:
+ 	friend class DebayerCpuThread;
+ 
+@@ -119,8 +134,17 @@ private:
+ 	void debayer12P_GBGB_BGR888(uint8_t *dst, const uint8_t *src[]);
+ 	template<bool addAlphaByte, bool ccmEnabled>
+ 	void debayer12P_RGRG_BGR888(uint8_t *dst, const uint8_t *src[]);
++	/* unpacked 10-bit RGB-IR 4x4, one function per line of the pattern */
++	template<bool addAlphaByte, bool ccmEnabled>
++	void debayerRgbIr10_GRGB(uint8_t *dst, const uint8_t *src[]);
++	template<bool addAlphaByte, bool ccmEnabled>
++	void debayerRgbIr10_IGIG1(uint8_t *dst, const uint8_t *src[]);
++	template<bool addAlphaByte, bool ccmEnabled>
++	void debayerRgbIr10_GBGR(uint8_t *dst, const uint8_t *src[]);
++	template<bool addAlphaByte, bool ccmEnabled>
++	void debayerRgbIr10_IGIG3(uint8_t *dst, const uint8_t *src[]);
+ 
+-	static int getInputConfig(PixelFormat inputFormat, DebayerInputConfig &config);
++	int getInputConfig(PixelFormat inputFormat, DebayerInputConfig &config) const;
+ 	static int getOutputConfig(PixelFormat outputFormat, DebayerOutputConfig &config);
+ 	int setupStandardBayerOrder(BayerFormat::Order order);
+ 	int setDebayerFunctions(PixelFormat inputFormat,
+@@ -157,6 +181,24 @@ private:
+ 	std::unique_ptr<SwStatsCpu> stats_;
+ 	unsigned int xShift_; /* Offset of 0/1 applied to window_.x */
+ 
++	bool rgbIr_ = false;
++	std::array<unsigned int, 3> irCoefQ8_ = { 72, 82, 61 };
++	int rgbIrBlack_ = 0; /* black level in 10-bit units, from params */
++
++	/*
++	 * Temporal noise reduction for RGB-IR: previous frame's green per
++	 * pixel and colour differences per group of 4 pixels. Each thread only
++	 * touches its own lines. tnrValid_ and tnrOutBase_ are written by
++	 * process() while no thread runs.
++	 */
++	bool tnrEnabled_ = true;
++	bool tnrValid_ = false;
++	const uint8_t *tnrOutBase_ = nullptr;
++	std::vector<int16_t> tnrLuma_;
++	std::vector<int16_t> tnrChroma_;
++	int tnrMotionThr_ = 12; /* 10-bit units, plus 1/16 of the signal */
++	std::atomic<unsigned int> tnrMovingGroups_ = 0;
++
+ 	static constexpr unsigned int kMinThreads = 1;
+ 	static constexpr unsigned int kMaxThreads = 8;
+ 	static constexpr unsigned int kDefaultThreads = 2;
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+index c73a16c..351c735 100644
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -7,6 +7,11 @@
+ 
+ #include "libcamera/internal/software_isp/software_isp.h"
+ 
++#include <algorithm>
++#include <array>
++#include <cstdio>
++#include <cmath>
++#include <cstdlib>
+ #include <memory>
+ #include <optional>
+ #include <stdint.h>
+@@ -106,6 +111,40 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+ 	}
+ 	stats->statsReady.connect(this, &SoftwareIsp::statsReady);
+ 
++	/*
++	 * RGB-IR 4x4 sensors: only the CPU debayer knows the pattern.
++	 * LIBCAMERA_SOFTISP_RGBIR=0/1 overrides the detection, and
++	 * LIBCAMERA_SOFTISP_IR_COEF sets the IR leakage of the colour pixels,
++	 * either one value or "r,g,b" (default 0.28,0.32,0.24, measured on the
++	 * OV01A1S of a Dell Latitude 9420 in IR-rich daylight).
++	 */
++	bool rgbIr = sensor->model() == "ov01a1s";
++	if (const char *env = utils::secure_getenv("LIBCAMERA_SOFTISP_RGBIR"))
++		rgbIr = std::string(env) != "0";
++	std::array<unsigned int, 3> irCoefQ8 = { 72, 82, 61 };
++	if (const char *env = utils::secure_getenv("LIBCAMERA_SOFTISP_IR_COEF")) {
++		double k[3];
++		int n = std::sscanf(env, "%lf,%lf,%lf", &k[0], &k[1], &k[2]);
++		if (n == 1)
++			k[1] = k[2] = k[0];
++		const bool valid = (n == 1 || n == 3) &&
++				   std::isfinite(k[0]) && std::isfinite(k[1]) &&
++				   std::isfinite(k[2]);
++		if (valid) {
++			for (unsigned int i = 0; i < 3; i++)
++				irCoefQ8[i] = static_cast<unsigned int>(std::clamp(k[i], 0.0, 4.0) * 256.0);
++		} else {
++			LOG(SoftwareIsp, Warning)
++				<< "Ignoring LIBCAMERA_SOFTISP_IR_COEF=" << env;
++		}
++	}
++	if (rgbIr) {
++		LOG(SoftwareIsp, Info)
++			<< "RGB-IR sensor " << sensor->model()
++			<< ", using the CPU debayer";
++		stats->setRgbIr(true, irCoefQ8);
++	}
++
+ #if HAVE_DEBAYER_EGL
+ 	const GlobalConfiguration &configuration = cm._d()->configuration();
+ 	std::optional<std::string> softISPMode = configuration.option<std::string>({ "software_isp", "mode" });
+@@ -119,7 +158,7 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+ 		}
+ 	}
+ 
+-	if (!softISPMode || softISPMode == "gpu") {
++	if (!rgbIr && (!softISPMode || softISPMode == "gpu")) {
+ 		if (eGL::isAvailable()) {
+ 			debayer_ = std::make_unique<DebayerEGL>(std::move(stats), cm);
+ 		} else {
+@@ -129,8 +168,11 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+ 	}
+ 
+ #endif
+-	if (!debayer_)
+-		debayer_ = std::make_unique<DebayerCpu>(std::move(stats), cm);
++	if (!debayer_) {
++		auto cpu = std::make_unique<DebayerCpu>(std::move(stats), cm);
++		cpu->setRgbIr(rgbIr, irCoefQ8);
++		debayer_ = std::move(cpu);
++	}
+ 
+ 	debayer_->inputBufferReady.connect(this, &SoftwareIsp::inputReady);
+ 	debayer_->outputBufferReady.connect(this, &SoftwareIsp::outputReady);
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 7fb77ce..5d8bc67 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -11,6 +11,8 @@
+ 
+ #include "libcamera/internal/software_isp/swstats_cpu.h"
+ 
++#include <algorithm>
++
+ #include <libcamera/base/log.h>
+ 
+ #include <libcamera/stream.h>
+@@ -375,6 +377,85 @@ void SwStatsCpu::statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats)
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
++/*
++ * RGB-IR 4x4 statistics (OV01A1S). The colour filter repeats every 4x4 pixels:
++ *
++ *   row 0: G R G B
++ *   row 1: I G I G
++ *   row 2: G B G R
++ *   row 3: I G I G
++ *
++ * Each 4x4 half-block (2 lines x 4 columns) gives one R, one B, four G and
++ * two IR samples. The colour pixels see IR too (no IR-cut filter), so IR is
++ * subtracted. The black level stays in the result (the IPA removes it), so
++ * only IR above black is subtracted.
++ */
++static constexpr int kRgbIrBlack10 = 64;
++static constexpr int kRgbIrSaturated10 = 1000;
++
++/*
++ * Remove the IR leaking into a colour pixel. Both values include the black
++ * level; ir is the IR pixel estimate. At most 3/4 of the colour signal is
++ * removed, so strongly IR-lit areas keep some signal instead of turning into
++ * amplified noise.
++ */
++static inline int rgbIrSubtract(int value, int irAbove, int coefQ8, int black)
++{
++	const int sub = irAbove * coefQ8 / 256;
++	const int maxSub = std::max(value - black, 0) * 3 / 4;
++	return value - std::min(sub, maxSub);
++}
++
++#define SWSTATS_RGBIR_SAMPLE(rv, bv)                                          \
++	{                                                                     \
++		int ir = (r1[x] + r1[x + 2]) / 2 - kRgbIrBlack10;             \
++		int rr = (rv);                                                \
++		int gg = (r0[x] + r0[x + 2] + r1[x + 1] + r1[x + 3]) / 4;     \
++		int bb = (bv);                                                \
++		if (std::max({ rr, gg, bb }) >= kRgbIrSaturated10) {          \
++			rr = gg = bb = 1023;                                  \
++		} else if (ir > 0) {                                          \
++			rr = rgbIrSubtract(rr, ir, irCoefQ8_[0], kRgbIrBlack10); \
++			gg = rgbIrSubtract(gg, ir, irCoefQ8_[1], kRgbIrBlack10); \
++			bb = rgbIrSubtract(bb, ir, irCoefQ8_[2], kRgbIrBlack10); \
++		}                                                             \
++		/* histogram index below depends on it: stay in 10 bits */   \
++		r = std::clamp(rr, 0, 1023);                                  \
++		g = std::clamp(gg, 0, 1023);                                  \
++		b = std::clamp(bb, 0, 1023);                                  \
++		SWSTATS_ACCUMULATE_LINE_STATS(4)                              \
++	}
++
++void SwStatsCpu::statsRgbIr10Line0(const uint8_t *src[], SwIspStats &stats)
++{
++	/* src[2] is a "G R G B" line, src[3] an "I G I G" line */
++	const uint16_t *r0 = (const uint16_t *)src[2] + window_.x;
++	const uint16_t *r1 = (const uint16_t *)src[3] + window_.x;
++
++	SWSTATS_START_LINE_STATS(uint16_t)
++	(void)g2;
++
++	for (unsigned int x = 0; x < window_.width; x += 4)
++		SWSTATS_RGBIR_SAMPLE(r0[x + 1], r0[x + 3])
++
++	SWSTATS_FINISH_LINE_STATS()
++}
++
++void SwStatsCpu::statsRgbIr10Line2(const uint8_t *src[], SwIspStats &stats)
++{
++	/* src[2] is a "G B G R" line, src[3] an "I G I G" line */
++	const uint16_t *r0 = (const uint16_t *)src[2] + window_.x;
++	const uint16_t *r1 = (const uint16_t *)src[3] + window_.x;
++
++	SWSTATS_START_LINE_STATS(uint16_t)
++	(void)g2;
++
++	for (unsigned int x = 0; x < window_.width; x += 4)
++		SWSTATS_RGBIR_SAMPLE(r0[x + 3], r0[x + 1])
++
++	SWSTATS_FINISH_LINE_STATS()
++}
++
+ /**
+  * \brief Reset state to start statistics gathering for a new frame
+  * \param[in] frame The frame number
+@@ -473,6 +554,31 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int stat
+ 	BayerFormat bayerFormat =
+ 		BayerFormat::fromPixelFormat(inputCfg.pixelFormat);
+ 
++	if (rgbIr_) {
++		if (bayerFormat.bitDepth != 10 ||
++		    bayerFormat.packing != BayerFormat::Packing::None) {
++			LOG(SwStatsCpu, Error)
++				<< "RGB-IR only supported for unpacked 10-bit, not "
++				<< inputCfg.pixelFormat;
++			return -EINVAL;
++		}
++		patternSize_ = Size(4, 4);
++		/* lines 0-3 of every 8: half the 4x4 blocks */
++		ySkipMask_ = 0x04;
++		xShift_ = 0;
++		swapLines_ = false;
++		sumShift_ = 2;
++		stats0_ = &SwStatsCpu::statsRgbIr10Line0;
++		stats2_ = &SwStatsCpu::statsRgbIr10Line2;
++		/* only used by the GPU debayer, which is not used for RGB-IR */
++		processFrame_ = &SwStatsCpu::processBayerFrame2;
++		LOG(SwStatsCpu, Info)
++			<< "RGB-IR 4x4 statistics, IR coefficients R/G/B "
++			<< irCoefQ8_[0] / 256.0 << "/" << irCoefQ8_[1] / 256.0
++			<< "/" << irCoefQ8_[2] / 256.0;
++		return 0;
++	}
++
+ 	if (bayerFormat.packing == BayerFormat::Packing::None &&
+ 	    setupStandardBayerOrder(bayerFormat.order) == 0) {
+ 		processFrame_ = &SwStatsCpu::processBayerFrame2;

@@ -1,0 +1,113 @@
+--- a/drivers/misc/mei/vsc-tp.c
++++ b/drivers/misc/mei/vsc-tp.c
+@@ -99,6 +99,42 @@
+ 	{}
+ };
+ 
++/*
++ * Some Tiger Lake firmware (e.g. Dell Latitude 9420) orders the SPFD _CRS
++ * GPIO resources differently:
++ *   0: GpioIo  (input)   wakeuphost
++ *   1: GpioIo  (output)  resetfw
++ *   2: GpioIo  (output)  wakeupfw
++ *   3: GpioInt           wakeuphostint (same pin as 0, carries ActiveLow)
++ * The default layout expects the GpioInt at index 1, so the lookup of
++ * "wakeupfw" (index 3) hits the GpioInt and fails with -ENOENT.
++ */
++static bool tgl_swap_reset_wake;
++module_param(tgl_swap_reset_wake, bool, 0444);
++MODULE_PARM_DESC(tgl_swap_reset_wake,
++		 "Tiger Lake layout: swap resetfw/wakeupfw (index 1 <-> 2), for testing");
++
++static const struct acpi_gpio_params tgl_wakeuphost_gpio = { 0, 0, false };
++static const struct acpi_gpio_params tgl_out1_gpio = { 1, 0, false };
++static const struct acpi_gpio_params tgl_out2_gpio = { 2, 0, false };
++static const struct acpi_gpio_params tgl_wakeuphostint_gpio = { 3, 0, false };
++
++static const struct acpi_gpio_mapping vsc_tp_acpi_gpios_tgl[] = {
++	{ "wakeuphost-gpios", &tgl_wakeuphost_gpio, 1 },
++	{ "wakeuphostint-gpios", &tgl_wakeuphostint_gpio, 1 },
++	{ "resetfw-gpios", &tgl_out1_gpio, 1 },
++	{ "wakeupfw-gpios", &tgl_out2_gpio, 1 },
++	{}
++};
++
++static const struct acpi_gpio_mapping vsc_tp_acpi_gpios_tgl_swapped[] = {
++	{ "wakeuphost-gpios", &tgl_wakeuphost_gpio, 1 },
++	{ "wakeuphostint-gpios", &tgl_wakeuphostint_gpio, 1 },
++	{ "resetfw-gpios", &tgl_out2_gpio, 1 },
++	{ "wakeupfw-gpios", &tgl_out1_gpio, 1 },
++	{}
++};
++
+ static irqreturn_t vsc_tp_isr(int irq, void *data)
+ {
+ 	struct vsc_tp *tp = data;
+@@ -450,6 +486,35 @@
+ 	return 1;
+ }
+ 
++static int vsc_tp_get_gpios(struct device *dev, struct vsc_tp *tp)
++{
++	int ret;
++
++	tp->wakeuphost = devm_gpiod_get(dev, "wakeuphostint", GPIOD_IN);
++	if (IS_ERR(tp->wakeuphost))
++		return PTR_ERR(tp->wakeuphost);
++
++	tp->resetfw = devm_gpiod_get(dev, "resetfw", GPIOD_OUT_HIGH);
++	if (IS_ERR(tp->resetfw)) {
++		ret = PTR_ERR(tp->resetfw);
++		goto put_wakeuphost;
++	}
++
++	tp->wakeupfw = devm_gpiod_get(dev, "wakeupfw", GPIOD_OUT_HIGH);
++	if (IS_ERR(tp->wakeupfw)) {
++		ret = PTR_ERR(tp->wakeupfw);
++		goto put_resetfw;
++	}
++
++	return 0;
++
++put_resetfw:
++	devm_gpiod_put(dev, tp->resetfw);
++put_wakeuphost:
++	devm_gpiod_put(dev, tp->wakeuphost);
++	return ret;
++}
++
+ static int vsc_tp_probe(struct spi_device *spi)
+ {
+ 	struct vsc_tp *tp;
+@@ -480,17 +545,20 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	tp->wakeuphost = devm_gpiod_get(dev, "wakeuphostint", GPIOD_IN);
+-	if (IS_ERR(tp->wakeuphost))
+-		return PTR_ERR(tp->wakeuphost);
+-
+-	tp->resetfw = devm_gpiod_get(dev, "resetfw", GPIOD_OUT_HIGH);
+-	if (IS_ERR(tp->resetfw))
+-		return PTR_ERR(tp->resetfw);
+-
+-	tp->wakeupfw = devm_gpiod_get(dev, "wakeupfw", GPIOD_OUT_HIGH);
+-	if (IS_ERR(tp->wakeupfw))
+-		return PTR_ERR(tp->wakeupfw);
++	ret = vsc_tp_get_gpios(dev, tp);
++	if (ret == -ENOENT) {
++		dev_info(dev, "default GPIO layout not usable, trying Tiger Lake layout%s\n",
++			 tgl_swap_reset_wake ? " (reset/wake swapped)" : "");
++		/* overrides the mapping set above; devm cleanup still clears it */
++		ret = acpi_dev_add_driver_gpios(ACPI_COMPANION(dev),
++						tgl_swap_reset_wake ?
++						vsc_tp_acpi_gpios_tgl_swapped :
++						vsc_tp_acpi_gpios_tgl);
++		if (!ret)
++			ret = vsc_tp_get_gpios(dev, tp);
++	}
++	if (ret)
++		return ret;
+ 
+ 	atomic_set(&tp->assert_cnt, 0);
+ 	init_waitqueue_head(&tp->xfer_wait);

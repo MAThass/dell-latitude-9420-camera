@@ -1,0 +1,76 @@
+name: Camera problem
+description: The camera does not work, or the picture is wrong
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing. Please fill in every field, it saves a lot of
+        back and forth. You can write in English or Polish.
+
+        Do not paste the full `dmesg` or `journalctl` output: it contains
+        serial numbers of your devices. `check-camera.sh` prints only what
+        is needed.
+  - type: input
+    id: model
+    attributes:
+      label: Laptop model
+      description: For example "Dell Latitude 9420 2-in-1". Run `cat /sys/class/dmi/id/product_name` if unsure.
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Distribution and version
+      placeholder: Fedora 44
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: What goes wrong?
+      options:
+        - No camera found in applications
+        - Camera found, but no picture / black picture
+        - Picture has wrong colours or a lot of noise
+        - Camera stops working after suspend
+        - Build or install script fails
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: check
+    attributes:
+      label: Output of check-camera.sh
+      description: |
+        Run this in the repository folder and paste the whole output:
+
+            bash scripts/check-camera.sh --capture
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: script-output
+    attributes:
+      label: Output of the failing script (if a script failed)
+      description: The last 50 lines are usually enough.
+      render: text
+  - type: textarea
+    id: description
+    attributes:
+      label: What did you do, what did you expect, what happened?
+      description: Screenshots of the picture help with colour and noise problems.
+    validations:
+      required: true
+  - type: dropdown
+    id: secureboot
+    attributes:
+      label: Secure Boot
+      description: "`mokutil --sb-state`"
+      options:
+        - Disabled
+        - Enabled (modules signed with my own key)
+        - Enabled (not sure about signing)
+        - I don't know
+    validations:
+      required: true

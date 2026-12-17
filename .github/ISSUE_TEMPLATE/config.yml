@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Fedora bug about this sensor
+    url: https://bugzilla.redhat.com/show_bug.cgi?id=2337595
+    about: General discussion of the OV01A1S camera in Fedora

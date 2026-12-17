@@ -1,0 +1,75 @@
+--- a/drivers/media/pci/intel/ipu-bridge.c
++++ b/drivers/media/pci/intel/ipu-bridge.c
+@@ -245,6 +245,54 @@
+ 	{ }
+ };
+ 
++/*
++ * Machines whose DSDT routes the sensor through the IVSC without declaring
++ * it: the sensor's _DEP lists only the INT3472 power device. On the Dell
++ * Latitude 9420 the IVSC (INTC1059) powers the OV01A1S and owns its CSI-2
++ * link, but LNK1._DEP = { DSC1 }. driver_data is the sensor HID.
++ */
++static const struct dmi_system_id ivsc_undeclared_dmi_ids[] = {
++	{
++		.matches = {
++			DMI_EXACT_MATCH(DMI_SYS_VENDOR, "Dell Inc."),
++			DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "Latitude 9420"),
++		},
++		.driver_data = "OVTI01AS",
++	},
++	{ }
++};
++
++static struct acpi_device *
++ipu_bridge_get_undeclared_ivsc_acpi_dev(struct acpi_device *adev)
++{
++	const struct dmi_system_id *dmi_id;
++	struct acpi_device *ivsc_adev;
++	unsigned int i;
++
++	for (dmi_id = dmi_first_match(ivsc_undeclared_dmi_ids); dmi_id;
++	     dmi_id = dmi_first_match(dmi_id + 1)) {
++		if (!acpi_dev_hid_match(adev, dmi_id->driver_data))
++			continue;
++
++		/* only real IVSC devices, a CVS chip is always declared */
++		for (i = 0; i < ARRAY_SIZE(ivsc_only_acpi_ids) - 1; i++) {
++			const char *hid = ivsc_only_acpi_ids[i].id;
++
++			for_each_acpi_dev_match(ivsc_adev, hid, NULL, -1) {
++				if (!ivsc_adev->status.enabled)
++					continue;
++
++				dev_dbg_once(ADEV_DEV(adev),
++					     "IVSC %s not in _DEP, using DMI quirk\n",
++					     acpi_dev_name(ivsc_adev));
++				return ivsc_adev;
++			}
++		}
++	}
++
++	return NULL;
++}
++
+ static struct acpi_device *ipu_bridge_get_ivsc_acpi_dev(struct acpi_device *adev)
+ {
+ 	unsigned int i;
+@@ -263,7 +311,7 @@
+ 				}
+ 	}
+ 
+-	return NULL;
++	return ipu_bridge_get_undeclared_ivsc_acpi_dev(adev);
+ }
+ 
+ static int ipu_bridge_match_ivsc_dev(struct device *dev, const void *adev)
+@@ -333,6 +381,8 @@
+ 
+ 		sensor->csi_dev = csi_dev;
+ 		sensor->ivsc_adev = adev;
++		dev_info(ADEV_DEV(sensor_adev), "routed through IVSC %s (%s)\n",
++			 acpi_dev_name(adev), dev_name(csi_dev));
+ 	}
+ 
+ 	return 0;

@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Builds all three modules in one go (used by DKMS):
+#   make -C /lib/modules/$(uname -r)/build M=$PWD modules
+obj-m += ipu-bridge/
+obj-m += mei-vsc-hw/
+obj-m += ov01a10/

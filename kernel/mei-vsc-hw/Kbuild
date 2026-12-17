@@ -1,0 +1,2 @@
+obj-m += mei-vsc-hw.o
+mei-vsc-hw-y := vsc-tp.o vsc-fw-loader.o
