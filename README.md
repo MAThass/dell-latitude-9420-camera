@@ -31,7 +31,7 @@ Tested on Fedora 44 with kernel `7.3.9-200.fc44` and libcamera 0.7.2.
 | 1 | The IVSC driver (`vsc-tp`) does not find its GPIOs: this Tiger Lake firmware lists them in a different order | Fallback GPIO mapping for that layout | `kernel/mei-vsc-hw` |
 | 2 | The ACPI tables do not say that the sensor sits behind the IVSC (`_DEP` lists only the INT3472 power device), so the IVSC is left out of the camera graph and the sensor gets no power or CSI-2 link | DMI quirk in `ipu-bridge` for the Latitude 9420 that adds the IVSC | `kernel/ipu-bridge` |
 | 3 | The `ov01a10` driver does not know the OV01A1S variant (`OVTI01AS`) | New variant with its register differences, and a wait until the IVSC has powered the sensor | `kernel/ov01a10` |
-| 4 | libcamera's software ISP does not know the RGB-IR 4x4 pattern: the picture is green and noisy | RGB-IR debayer with IR subtraction, statistics, temporal noise reduction and a tuning file | `libcamera/` |
+| 4 | libcamera's software ISP does not know the RGB-IR 4x4 pattern: the picture is green and noisy | RGB-IR debayer with IR subtraction, statistics, temporal noise reduction and a tuning file; runs on the integrated GPU, with a CPU fallback | `libcamera/` |
 
 The RGB-IR pattern of the sensor (2 of every 8 pixels see only infrared,
 and the colour pixels see infrared too, since there is no IR-cut filter):
@@ -165,6 +165,7 @@ Set them for PipeWire or for a single program, e.g.
 | `LIBCAMERA_SOFTISP_IR_COEF` | `0.28,0.32,0.24` | how much infrared the R, G, B pixels see (one value or `r,g,b`, 0 to 4) |
 | `LIBCAMERA_SOFTISP_TNR` | on | `0` turns the temporal noise filter off |
 | `LIBCAMERA_SOFTISP_TNR_MOTION` | `12` | motion threshold of the noise filter; lower reacts faster to motion, higher removes more flicker |
+| `LIBCAMERA_SOFTISP_GPU` | on | `0` does the image processing on the CPU instead of the GPU (same picture, much higher CPU load) |
 
 The default contrast (1.25) is set in
 `/usr/share/libcamera/ipa/simple/ov01a1s.yaml`.
@@ -175,14 +176,19 @@ Works:
 - colour picture at 1288x808, 30 fps, in PipeWire applications;
 - camera LED lights while the camera is in use (it is controlled by the
   hardware, not by these drivers);
-- the camera starts by itself after boot, no scripts needed.
+- the camera starts by itself after boot, no scripts needed;
+- image processing runs on the integrated GPU (Iris Xe, OpenGL ES 3.0): a
+  300-frame capture with `cam` used 0.8 s of CPU time, against 8.1 s with
+  `LIBCAMERA_SOFTISP_GPU=0` (about 7 % instead of 70 % of one core at
+  30 fps). Both give the same picture.
 
 Known issues:
 - after suspend the camera may deliver no frames for a few minutes
   (kernel log: `stream stop time out`); it recovers by itself, a reboot
   fixes it at once;
-- image processing runs on the CPU: about 13 ms per frame, roughly 40 % of
-  one core at 30 fps;
+- the GPU path gives only 32-bit formats (`XRGB8888`, `XBGR8888` and their
+  alpha variants); a program that insists on 24-bit `BGR888`/`RGB888` needs
+  `LIBCAMERA_SOFTISP_GPU=0`;
 - in dim light the sensor runs at its maximum gain, so the picture is grainy;
 - only one stream at a time; asking for a processed and a raw stream
   together can leave the camera stuck for about a minute;
@@ -271,7 +277,7 @@ Testowane na Fedorze 44 z jądrem `7.3.9-200.fc44` i libcamera 0.7.2.
 | 1 | Sterownik IVSC (`vsc-tp`) nie znajduje swoich pinów GPIO, bo firmware Tiger Lake podaje je w innej kolejności | Zapasowe przypisanie GPIO dla tego układu | `kernel/mei-vsc-hw` |
 | 2 | Tabele ACPI nie mówią, że sensor jest podłączony przez IVSC (`_DEP` wymienia tylko układ zasilania INT3472), więc IVSC nie trafia do grafu kamery, a sensor nie dostaje zasilania ani łącza CSI-2 | Wyjątek DMI w `ipu-bridge` dla Latitude 9420, który dodaje IVSC | `kernel/ipu-bridge` |
 | 3 | Sterownik `ov01a10` nie zna wariantu OV01A1S (`OVTI01AS`) | Nowy wariant z różnicami w rejestrach i czekanie, aż IVSC włączy zasilanie sensora | `kernel/ov01a10` |
-| 4 | Programowy ISP w libcamera nie zna wzoru RGB-IR 4x4: obraz jest zielony i zaszumiony | Dekoder RGB-IR z odejmowaniem podczerwieni, statystyki, filtr czasowy szumu i plik strojenia | `libcamera/` |
+| 4 | Programowy ISP w libcamera nie zna wzoru RGB-IR 4x4: obraz jest zielony i zaszumiony | Dekoder RGB-IR z odejmowaniem podczerwieni, statystyki, filtr czasowy szumu i plik strojenia; działa na zintegrowanej karcie graficznej, z zapasową ścieżką na procesorze | `libcamera/` |
 
 Wzór filtrów sensora (2 na 8 pikseli widzą tylko podczerwień, a piksele
 kolorowe też ją widzą, bo nie ma filtra IR):
@@ -408,6 +414,7 @@ Ustawia się je dla PipeWire albo dla jednego programu, np.
 | `LIBCAMERA_SOFTISP_IR_COEF` | `0.28,0.32,0.24` | ile podczerwieni widzą piksele R, G, B (jedna wartość albo `r,g,b`, od 0 do 4) |
 | `LIBCAMERA_SOFTISP_TNR` | włączone | `0` wyłącza filtr czasowy szumu |
 | `LIBCAMERA_SOFTISP_TNR_MOTION` | `12` | próg ruchu filtra szumu: niższy szybciej reaguje na ruch, wyższy mocniej usuwa migotanie |
+| `LIBCAMERA_SOFTISP_GPU` | włączone | `0` przenosi obróbkę obrazu z karty graficznej na procesor (ten sam obraz, dużo większe obciążenie procesora) |
 
 Domyślny kontrast (1,25) jest ustawiony w
 `/usr/share/libcamera/ipa/simple/ov01a1s.yaml`.
@@ -418,13 +425,18 @@ Działa:
 - kolorowy obraz 1288x808, 30 fps, w aplikacjach używających PipeWire;
 - dioda kamery świeci, gdy kamera pracuje (steruje nią sprzęt, nie te
   sterowniki);
-- kamera startuje sama po uruchomieniu systemu, bez żadnych skryptów.
+- kamera startuje sama po uruchomieniu systemu, bez żadnych skryptów;
+- obróbka obrazu działa na zintegrowanej karcie graficznej (Iris Xe,
+  OpenGL ES 3.0): nagranie 300 klatek przez `cam` zajęło 0,8 s czasu
+  procesora, a z `LIBCAMERA_SOFTISP_GPU=0` 8,1 s (około 7 % zamiast 70 %
+  jednego rdzenia przy 30 fps). Obraz jest w obu przypadkach taki sam.
 
 Znane problemy:
 - po uśpieniu laptopa kamera może przez kilka minut nie podawać obrazu (w
   logu jądra: `stream stop time out`); wraca sama, restart naprawia od razu;
-- obróbka obrazu działa na procesorze: około 13 ms na klatkę, czyli około
-  40 % jednego rdzenia przy 30 fps;
+- ścieżka GPU daje tylko formaty 32-bitowe (`XRGB8888`, `XBGR8888` i ich
+  odmiany z kanałem alfa); program, który wymaga 24-bitowego
+  `BGR888`/`RGB888`, potrzebuje `LIBCAMERA_SOFTISP_GPU=0`;
 - przy słabym świetle sensor pracuje na maksymalnym wzmocnieniu, więc obraz
   jest ziarnisty;
 - tylko jeden strumień naraz; zażądanie jednocześnie obrazu przetworzonego i

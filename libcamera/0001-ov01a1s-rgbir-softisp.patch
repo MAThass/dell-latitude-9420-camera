@@ -1,5 +1,5 @@
 diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
-index 5518709..72d2eda 100644
+index 5518709..712caba 100644
 --- a/include/libcamera/internal/software_isp/swstats_cpu.h
 +++ b/include/libcamera/internal/software_isp/swstats_cpu.h
 @@ -11,6 +11,8 @@
@@ -31,7 +31,7 @@ index 5518709..72d2eda 100644
  	int configure(const StreamConfiguration &inputCfg, unsigned int statsBufferCount = 1);
  	void setWindow(const Rectangle &window);
  	void startFrame(uint32_t frame);
-@@ -102,6 +117,10 @@ private:
+@@ -102,7 +117,12 @@ private:
  	void statsBGGR12PLine0(const uint8_t *src[], SwIspStats &stats);
  	void statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats);
  
@@ -40,9 +40,11 @@ index 5518709..72d2eda 100644
 +	void statsRgbIr10Line2(const uint8_t *src[], SwIspStats &stats);
 +
  	void processBayerFrame2(MappedFrameBuffer &in);
++	void processRgbIrFrame(MappedFrameBuffer &in);
  
  	processFrameFn processFrame_;
-@@ -121,6 +140,9 @@ private:
+ 
+@@ -121,6 +141,9 @@ private:
  	unsigned int stride_;
  	unsigned int sumShift_;
  
@@ -185,6 +187,256 @@ index 2804315..2fc7fdd 100644
  		{ "ov2685", {
  			.unitCellSize = { 1750, 1750 },
  			.testPatternModes = {
+diff --git a/src/libcamera/shaders/meson.build b/src/libcamera/shaders/meson.build
+index c409ff9..1b12eed 100644
+--- a/src/libcamera/shaders/meson.build
++++ b/src/libcamera/shaders/meson.build
+@@ -7,6 +7,8 @@ shader_files = files([
+     'bayer_unpacked.frag',
+     'bayer_unpacked.vert',
+     'identity.vert',
++    'rgbir.frag',
++    'rgbir.vert',
+ ])
+ 
+ # Generate header from shaders
+diff --git a/src/libcamera/shaders/rgbir.frag b/src/libcamera/shaders/rgbir.frag
+new file mode 100644
+index 0000000..e705fe7
+--- /dev/null
++++ b/src/libcamera/shaders/rgbir.frag
+@@ -0,0 +1,212 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * RGB-IR 4x4 debayer for the OV01A1S, the GPU version of
++ * DebayerCpu::debayerRgbIr10_*(). Integer arithmetic throughout, so the
++ * result matches the CPU path. Needs "#version 300 es" prepended
++ * (OpenGL ES 3.0: integer textures, texelFetch, two render targets).
++ *
++ * Colour filter pattern, in buffer coordinates:
++ *
++ *   G R G B
++ *   I G I G
++ *   G B G R
++ *   I G I G
++ *
++ * Luma comes from the G pixels at full resolution. The colour differences
++ * (R-G, B-G) and the IR estimate come from averages over a 6x5 window
++ * around each group of 4 pixels of a row. The colour pixels see IR too, so
++ * the IR share is subtracted.
++ *
++ * Temporal noise reduction: render target 1 keeps, for every output pixel,
++ * the filtered colour differences of its group, the filtered group green
++ * (motion reference) and the filtered luma. The next frame reads them back
++ * from state_in.
++ */
++
++precision highp float;
++precision highp int;
++precision highp sampler2D;
++precision highp isampler2D;
++
++/* 16-bit little endian samples (10 bits used) as an RG8 texture */
++uniform sampler2D tex_y;
++/* Previous frame: dR, dB, group green reference, luma */
++uniform isampler2D state_in;
++
++/* Output pixel (0, 0) is input pixel win_offset; both multiples of 4 */
++uniform ivec2 win_offset;
++uniform int ir_black;		/* black level, 10-bit units */
++uniform ivec3 ir_coef;		/* IR leakage of R, G, B, 8.8 fixed point */
++uniform int tnr_mode;		/* 0: off, 1: store only (first frame), 2: filter */
++uniform int tnr_motion;		/* motion threshold, 10-bit units */
++
++uniform vec3 awb;
++uniform mat3 ccm;
++uniform vec3 blacklevel;
++uniform float gamma;
++uniform float contrastExp;
++
++layout(location = 0) out vec4 frag_color;
++layout(location = 1) out ivec4 state_out;
++
++const int kSaturated = 1000;
++const int kChromaFade = 32;
++const int kChromaThr = 48;
++const int kChromaShift = 2;
++const int kLumaThr = 24;
++const int kLumaShift = 1;
++const int kGroupShift = 2;
++
++const int G = 0;
++const int R = 1;
++const int B = 2;
++const int I = 3;
++
++/* C-style integer division (rounds toward zero) for any sign */
++int tdiv(int a, int b)
++{
++	return a >= 0 ? a / b : -((-a) / b);
++}
++
++int raw(int x, int y)
++{
++	vec4 t = texelFetch(tex_y, ivec2(x, y), 0);
++	return int(t.r * 255.0 + 0.5) + int(t.g * 255.0 + 0.5) * 256;
++}
++
++int colour(int x, int y)
++{
++	int c = x & 3;
++	int r = y & 3;
++
++	if ((r & 1) == 1)
++		return (c & 1) == 0 ? I : G;
++	if ((c & 1) == 0)
++		return G;
++	if (r == 0)
++		return c == 1 ? R : B;
++	return c == 1 ? B : R;
++}
++
++/* Remove the IR leaking into a colour pixel, at most 3/4 of the signal */
++int irSubtract(int value, int irAbove, int coefQ8)
++{
++	int sub = irAbove * coefQ8 / 256;
++	int maxSub = max(value - ir_black, 0) * 3 / 4;
++	return value - min(sub, maxSub);
++}
++
++int temporal(int prev, int cur, int thr, int shift)
++{
++	int d = cur - prev;
++	int ad = abs(d);
++	if (ad > 2 * thr)
++		return cur;
++	if (ad > thr)
++		return prev + tdiv(d, 2);
++	return prev + tdiv(d, 1 << shift);
++}
++
++float applyContrast(float value)
++{
++	if (value < 0.5)
++		return 0.5 * pow(value / 0.5, contrastExp);
++	else
++		return 1.0 - 0.5 * pow((1.0 - value) / 0.5, contrastExp);
++}
++
++void main(void)
++{
++	ivec2 out_pos = ivec2(gl_FragCoord.xy);
++	int x = out_pos.x + win_offset.x;
++	int y = out_pos.y + win_offset.y;
++	int x0 = x & ~3;
++
++	/* Group averages over columns -1..4 and lines -2..2 (G: 0..3, -1..1) */
++	ivec4 sum = ivec4(0);	/* G, R, B, I */
++	ivec4 num = ivec4(0);
++	for (int d = -2; d <= 2; d++) {
++		for (int j = -1; j <= 4; j++) {
++			int c = colour(x0 + j, y + d);
++			if (c == G && (d < -1 || d > 1 || j < 0 || j > 3))
++				continue;
++			int v = raw(x0 + j, y + d);
++			sum[c] += v;
++			num[c] += 1;
++		}
++	}
++	int ga = sum[G] / num[G];
++	int ra = sum[R] / num[R];
++	int ba = sum[B] / num[B];
++	int ia = sum[I] / num[I];
++
++	bool groupSat = max(max(ra, ga), ba) >= kSaturated;
++	int irAbove = max(ia - ir_black, 0);
++	int gs = irSubtract(ga, irAbove, ir_coef.g);
++	int dR = irSubtract(ra, irAbove, ir_coef.r) - gs;
++	int dB = irSubtract(ba, irAbove, ir_coef.b) - gs;
++	int gAbove = max(gs - ir_black, 0);
++	if (gAbove < kChromaFade) {
++		/* Mostly noise in the darkest areas: fade the colour out */
++		dR = tdiv(dR * gAbove, kChromaFade);
++		dB = tdiv(dB * gAbove, kChromaFade);
++	}
++
++	/* Motion: group green against its filtered value from earlier frames */
++	ivec4 prev = ivec4(0);
++	bool moving = tnr_mode != 2 || groupSat;
++	int ref = min(ga, 1023);
++	if (tnr_mode != 0) {
++		prev = texelFetch(state_in, out_pos, 0);
++		if (!moving) {
++			int thr = tnr_motion + max(ga - ir_black, 0) / 16;
++			moving = abs(ga - prev.z) > thr;
++		}
++		if (!moving) {
++			ref = prev.z + tdiv(ga - prev.z, 1 << kGroupShift);
++			dR = temporal(prev.x, dR, kChromaThr, kChromaShift);
++			dB = temporal(prev.y, dB, kChromaThr, kChromaShift);
++		}
++		dR = clamp(dR, -1023, 1023);
++		dB = clamp(dB, -1023, 1023);
++	}
++
++	/* Green at this pixel: its own value or the average of 4 neighbours */
++	int gp;
++	if (colour(x, y) == G)
++		gp = raw(x, y);
++	else
++		gp = (raw(x - 1, y) + raw(x + 1, y) + raw(x, y - 1) + raw(x, y + 1)) / 4;
++
++	int r, g, b;
++	if (groupSat || gp >= kSaturated) {
++		r = g = b = 1023;
++	} else {
++		g = irSubtract(gp, irAbove, ir_coef.g);
++		if (!moving)
++			g = temporal(prev.w, g, kLumaThr + max(g - ir_black, 0) / 8,
++				     kLumaShift);
++		r = g + dR;
++		b = g + dB;
++	}
++	state_out = ivec4(dR, dB, ref, g);
++
++	/* Same 8-bit quantisation as the CPU lookup tables */
++	vec3 rgb = vec3(ivec3(clamp(r, 0, 1023), clamp(g, 0, 1023),
++			      clamp(b, 0, 1023)) >> 2) / 256.0;
++
++	rgb = (rgb - blacklevel) / (1.0 - blacklevel);
++	rgb = clamp(rgb * awb, vec3(0.0), vec3(1.0));
++	rgb = ccm * rgb;
++	rgb = clamp(rgb, 0.0, 1.0);
++	rgb.r = applyContrast(rgb.r);
++	rgb.g = applyContrast(rgb.g);
++	rgb.b = applyContrast(rgb.b);
++	rgb = pow(rgb, vec3(gamma));
++
++#if defined(SWAP_BLUE)
++	frag_color = vec4(rgb.bgr, 1.0);
++#else
++	frag_color = vec4(rgb, 1.0);
++#endif
++}
+diff --git a/src/libcamera/shaders/rgbir.vert b/src/libcamera/shaders/rgbir.vert
+new file mode 100644
+index 0000000..f8a02b0
+--- /dev/null
++++ b/src/libcamera/shaders/rgbir.vert
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * RGB-IR 4x4 debayer, vertex shader: a full-screen quad. The fragment
++ * shader works with gl_FragCoord, so no texture coordinates are needed.
++ * Needs "#version 300 es" prepended.
++ */
++
++in vec4 vertexIn;
++
++void main(void)
++{
++	gl_Position = vertexIn;
++}
 diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
 index 49382b4..ff24e55 100644
 --- a/src/libcamera/software_isp/debayer_cpu.cpp
@@ -683,8 +935,351 @@ index 5281c65..168580a 100644
  	static constexpr unsigned int kMinThreads = 1;
  	static constexpr unsigned int kMaxThreads = 8;
  	static constexpr unsigned int kDefaultThreads = 2;
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 02651fe..176691b 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <algorithm>
+ #include <assert.h>
++#include <cstdio>
+ #include <memory>
+ #include <stdlib.h>
+ #include <string>
+@@ -27,6 +28,9 @@
+ 
+ #include "../shaders/glsl_shaders.h"
+ 
++/* RGB-IR: OpenGL ES 3.0 integer textures and multiple render targets */
++#include <GLES3/gl3.h>
++
+ namespace libcamera {
+ 
+ /**
+@@ -50,7 +54,7 @@ DebayerEGL::~DebayerEGL()
+ {
+ }
+ 
+-int DebayerEGL::getInputConfig(PixelFormat inputFormat, DebayerInputConfig &config)
++int DebayerEGL::getInputConfig(PixelFormat inputFormat, DebayerInputConfig &config) const
+ {
+ 	BayerFormat bayerFormat =
+ 		BayerFormat::fromPixelFormat(inputFormat);
+@@ -60,6 +64,21 @@ int DebayerEGL::getInputConfig(PixelFormat inputFormat, DebayerInputConfig &conf
+ 						   formats::XBGR8888,
+ 						   formats::ABGR8888 };
+ 
++	if (rgbIr_) {
++		if (bayerFormat.bitDepth == 10 &&
++		    bayerFormat.packing == BayerFormat::Packing::None) {
++			config.bpp = 16;
++			config.patternSize.width = 4;
++			config.patternSize.height = 4;
++			config.outputFormats = outputFormats;
++			return 0;
++		}
++
++		LOG(Debayer, Info)
++			<< "RGB-IR: unsupported input format " << inputFormat;
++		return -EINVAL;
++	}
++
+ 	if ((bayerFormat.bitDepth == 8 || bayerFormat.bitDepth == 10) &&
+ 	    bayerFormat.packing == BayerFormat::Packing::None &&
+ 	    isStandardBayerOrder(bayerFormat.order)) {
+@@ -348,6 +367,192 @@ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+ 	inputBufferCount_ = inputCfg.bufferCount;
+ 	outputBufferCount_ = outputCfg.bufferCount;
+ 
++	tnrValid_ = false;
++	if (rgbIr_) {
++		if (const char *env = utils::secure_getenv("LIBCAMERA_SOFTISP_TNR"))
++			tnrEnabled_ = std::string(env) != "0";
++		if (const char *m = utils::secure_getenv("LIBCAMERA_SOFTISP_TNR_MOTION"))
++			tnrMotionThr_ = std::clamp(atoi(m), 0, 1023);
++		LOG(Debayer, Info)
++			<< "RGB-IR on the GPU, temporal noise reduction "
++			<< (tnrEnabled_ ? "on" : "off (LIBCAMERA_SOFTISP_TNR=0)")
++			<< ", motion threshold " << tnrMotionThr_;
++	}
++
++	return 0;
++}
++
++/*
++ * RGB-IR 4x4 debayer, see rgbir.frag. The output is the centred window of
++ * the input, as in the CPU debayer, without scaling.
++ */
++int DebayerEGL::initRgbIrShaders(PixelFormat outputFormat)
++{
++	std::vector<std::string> shaderEnv;
++	GLenum err;
++
++	const char *version = reinterpret_cast<const char *>(glGetString(GL_VERSION));
++	int major = 0;
++	if (!version || std::sscanf(version, "OpenGL ES %d", &major) != 1 || major < 3) {
++		LOG(Debayer, Error)
++			<< "RGB-IR on the GPU needs OpenGL ES 3.0, have "
++			<< (version ? version : "none")
++			<< "; set LIBCAMERA_SOFTISP_GPU=0 to use the CPU";
++		return -ENODEV;
++	}
++
++	egl_.pushEnv(shaderEnv, "#version 300 es");
++
++	switch (outputFormat) {
++	case formats::ARGB8888:
++	case formats::XRGB8888:
++		break;
++	case formats::ABGR8888:
++	case formats::XBGR8888:
++		egl_.pushEnv(shaderEnv, "#define SWAP_BLUE");
++		break;
++	default:
++		LOG(Debayer, Error) << "Unsupported output format";
++		return -EINVAL;
++	}
++
++	/* 16-bit samples, uploaded as two 8-bit channels */
++	glFormat_ = GL_RG;
++	bytesPerPixel_ = 2;
++	shaderStridePixels_ = inputConfig_.stride;
++
++	if (egl_.compileVertexShader(vertexShaderId_, rgbir_vert, shaderEnv)) {
++		LOG(Debayer, Error) << "Compile RGB-IR vertex shader fail";
++		return -ENODEV;
++	}
++	utils::scope_exit vShaderGuard([&] { glDeleteShader(vertexShaderId_); });
++
++	if (egl_.compileFragmentShader(fragmentShaderId_, rgbir_frag, shaderEnv)) {
++		LOG(Debayer, Error) << "Compile RGB-IR fragment shader fail";
++		return -ENODEV;
++	}
++	utils::scope_exit fShaderGuard([&] { glDeleteShader(fragmentShaderId_); });
++
++	if (egl_.linkProgram(programId_, vertexShaderId_, fragmentShaderId_)) {
++		LOG(Debayer, Error) << "Linking RGB-IR program fail";
++		return -ENODEV;
++	}
++
++	egl_.useProgram(programId_);
++	err = glGetError();
++	if (err != GL_NO_ERROR) {
++		LOG(Debayer, Error) << "Use program error " << err;
++		return -ENODEV;
++	}
++
++	getShaderVariableLocations();
++	stateUniformIn_ = glGetUniformLocation(programId_, "state_in");
++	winOffsetUniform_ = glGetUniformLocation(programId_, "win_offset");
++	irBlackUniform_ = glGetUniformLocation(programId_, "ir_black");
++	irCoefUniform_ = glGetUniformLocation(programId_, "ir_coef");
++	tnrModeUniform_ = glGetUniformLocation(programId_, "tnr_mode");
++	tnrMotionUniform_ = glGetUniformLocation(programId_, "tnr_motion");
++
++	return 0;
++}
++
++/* Two textures with the temporal filter state, one read, one written */
++int DebayerEGL::createRgbIrState()
++{
++	glGenTextures(2, stateTex_);
++	for (GLuint tex : stateTex_) {
++		glActiveTexture(GL_TEXTURE2);
++		glBindTexture(GL_TEXTURE_2D, tex);
++		glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA16I,
++			       outputSize_.width, outputSize_.height);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++	}
++
++	GLenum err = glGetError();
++	if (err != GL_NO_ERROR) {
++		LOG(Debayer, Error) << "RGB-IR state textures fail " << err;
++		destroyRgbIrState();
++		return -ENODEV;
++	}
++
++	stateIndex_ = 0;
++	tnrValid_ = false;
++	return 0;
++}
++
++void DebayerEGL::destroyRgbIrState()
++{
++	if (stateTex_[0] || stateTex_[1])
++		glDeleteTextures(2, stateTex_);
++	stateTex_[0] = stateTex_[1] = 0;
++	tnrValid_ = false;
++}
++
++void DebayerEGL::setRgbIrShaderValues(eGLImage &eglImageIn, const DebayerParams &params)
++{
++	static const GLfloat vcoordinates[4][2] = {
++		{ -1.0f, -1.0f },
++		{ -1.0f, +1.0f },
++		{ +1.0f, +1.0f },
++		{ +1.0f, -1.0f },
++	};
++
++	glEnableVertexAttribArray(attributeVertex_);
++	glVertexAttribPointer(attributeVertex_, 2, GL_FLOAT, GL_FALSE,
++			      2 * sizeof(GLfloat), vcoordinates);
++
++	glUniform1i(textureUniformBayerDataIn_, eglImageIn.texture_unit_uniform_id_);
++	glUniform1i(stateUniformIn_, 2);
++	glUniform2i(winOffsetUniform_, window_.x, window_.y);
++	glUniform1i(irBlackUniform_, static_cast<GLint>(params.blackLevel.g() * 1024.0f));
++	glUniform3i(irCoefUniform_, irCoefQ8_[0], irCoefQ8_[1], irCoefQ8_[2]);
++	glUniform1i(tnrModeUniform_, !tnrEnabled_ ? 0 : (tnrValid_ ? 2 : 1));
++	glUniform1i(tnrMotionUniform_, tnrMotionThr_);
++
++	glUniformMatrix3fv(ccmUniformDataIn_, 1, GL_TRUE, params.combinedMatrix.data().data());
++	glUniform3f(blackLevelUniformDataIn_, params.blackLevel[0], params.blackLevel[1], params.blackLevel[2]);
++	glUniform3f(awbUniformDataIn_, params.gains[0], params.gains[1], params.gains[2]);
++	glUniform1f(gammaUniformDataIn_, params.gamma);
++	glUniform1f(contrastExpUniformDataIn_, params.contrastExp);
++}
++
++int DebayerEGL::debayerRgbIrGPU(eGLImage &eglImageIn, eGLImage &eglImageOut, const DebayerParams &params)
++{
++	const GLuint readTex = stateTex_[stateIndex_];
++	const GLuint writeTex = stateTex_[stateIndex_ ^ 1];
++	static const GLenum drawBuffers[] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
++
++	if (egl_.attachTextureToFBO(eglImageOut))
++		return -ENODEV;
++	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, writeTex, 0);
++	glDrawBuffers(2, drawBuffers);
++	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
++		LOG(Debayer, Error) << "RGB-IR framebuffer incomplete";
++		return -ENODEV;
++	}
++
++	glActiveTexture(GL_TEXTURE2);
++	glBindTexture(GL_TEXTURE_2D, readTex);
++
++	setRgbIrShaderValues(eglImageIn, params);
++
++	glViewport(0, 0, outputSize_.width, outputSize_.height);
++	glDrawArrays(GL_TRIANGLE_FAN, 0, DEBAYER_OPENGL_COORDS);
++
++	GLenum err = glGetError();
++	if (err != GL_NO_ERROR) {
++		LOG(eGL, Error) << "RGB-IR drawing fail " << err;
++		tnrValid_ = false;
++		return -ENODEV;
++	}
++
++	egl_.flushOutput();
++	stateIndex_ ^= 1;
++	tnrValid_ = tnrEnabled_;
++
+ 	return 0;
+ }
+ 
+@@ -604,6 +809,9 @@ int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const Debaye
+ 	if (!eglImageOut)
+ 		return -ENOMEM;
+ 
++	if (rgbIr_)
++		return debayerRgbIrGPU(*eglImageIn, *eglImageOut, params);
++
+ 	egl_.attachTextureToFBO(*eglImageOut);
+ 	setShaderVariableValues(*eglImageIn, params);
+ 
+@@ -685,6 +893,12 @@ int DebayerEGL::start()
+ 
+ 	LOG(Debayer, Debug) << "Available fragment shader texture units " << maxTextureImageUnits;
+ 
++	if (rgbIr_) {
++		if (initRgbIrShaders(outputPixelFormat_) || createRgbIrState())
++			return -EINVAL;
++		return 0;
++	}
++
+ 	if (initBayerShaders(inputPixelFormat_, outputPixelFormat_))
+ 		return -EINVAL;
+ 
+@@ -695,6 +909,7 @@ void DebayerEGL::stop()
+ {
+ 	eglImageOutCache_.clear();
+ 	eglImageInCache_.clear();
++	destroyRgbIrState();
+ 
+ 	if (programId_)
+ 		glDeleteProgram(programId_);
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index d6223f3..8956422 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -9,6 +9,9 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
++#include <array>
++
+ #include <deque>
+ #include <memory>
+ #include <stdint.h>
+@@ -61,10 +64,27 @@ public:
+ 
+ 	SizeRange sizes(PixelFormat inputFormat, const Size &inputSize) override;
+ 
++	/*
++	 * RGB-IR 4x4 colour filter (OV01A1S), see rgbir.frag. irCoefQ8 is the
++	 * IR leakage of the R, G and B pixels in 8.8 fixed point. Must be set
++	 * before configure().
++	 */
++	void setRgbIr(bool enable, const std::array<unsigned int, 3> &irCoefQ8)
++	{
++		rgbIr_ = enable;
++		for (unsigned int i = 0; i < 3; i++)
++			irCoefQ8_[i] = std::min(irCoefQ8[i], 1024u);
++	}
++
+ private:
+-	static int getInputConfig(PixelFormat inputFormat, DebayerInputConfig &config);
++	int getInputConfig(PixelFormat inputFormat, DebayerInputConfig &config) const;
+ 	static int getOutputConfig(PixelFormat outputFormat, DebayerOutputConfig &config);
+ 	int initBayerShaders(PixelFormat inputFormat, PixelFormat outputFormat);
++	int initRgbIrShaders(PixelFormat outputFormat);
++	int createRgbIrState();
++	void destroyRgbIrState();
++	void setRgbIrShaderValues(eGLImage &eglImageIn, const DebayerParams &params);
++	int debayerRgbIrGPU(eGLImage &eglImageIn, eGLImage &eglImageOut, const DebayerParams &params);
+ 	int getShaderVariableLocations();
+ 	void setShaderVariableValues(eGLImage &eGLImageIn, const DebayerParams &params);
+ 	int debayerGPU(FrameBuffer *input, FrameBuffer *output, const DebayerParams &params, std::optional<MappedFrameBuffer> *mappedInputBuffer, std::optional<DmaSyncer> *inputBufferDmaSyncer);
+@@ -120,6 +140,22 @@ private:
+ 	GLint glFormat_;
+ 	unsigned int bytesPerPixel_;
+ 	uint32_t shaderStridePixels_;
++
++	/* RGB-IR */
++	bool rgbIr_ = false;
++	std::array<unsigned int, 3> irCoefQ8_ = { 72, 82, 61 };
++	bool tnrEnabled_ = true;
++	int tnrMotionThr_ = 12;
++	bool tnrValid_ = false;
++	/* Temporal filter state, read from one texture and written to the other */
++	GLuint stateTex_[2] = { 0, 0 };
++	unsigned int stateIndex_ = 0;
++	GLint stateUniformIn_ = -1;
++	GLint winOffsetUniform_ = -1;
++	GLint irBlackUniform_ = -1;
++	GLint irCoefUniform_ = -1;
++	GLint tnrModeUniform_ = -1;
++	GLint tnrMotionUniform_ = -1;
+ };
+ 
+ } /* namespace libcamera */
 diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
-index c73a16c..351c735 100644
+index c73a16c..31ab9f8 100644
 --- a/src/libcamera/software_isp/software_isp.cpp
 +++ b/src/libcamera/software_isp/software_isp.cpp
 @@ -7,6 +7,11 @@
@@ -699,13 +1294,14 @@ index c73a16c..351c735 100644
  #include <memory>
  #include <optional>
  #include <stdint.h>
-@@ -106,6 +111,40 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+@@ -106,6 +111,42 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
  	}
  	stats->statsReady.connect(this, &SoftwareIsp::statsReady);
  
 +	/*
-+	 * RGB-IR 4x4 sensors: only the CPU debayer knows the pattern.
-+	 * LIBCAMERA_SOFTISP_RGBIR=0/1 overrides the detection, and
++	 * RGB-IR 4x4 sensors (rgbir.frag on the GPU, or the CPU debayer).
++	 * LIBCAMERA_SOFTISP_RGBIR=0/1 overrides the detection,
++	 * LIBCAMERA_SOFTISP_GPU=0 forces the CPU debayer, and
 +	 * LIBCAMERA_SOFTISP_IR_COEF sets the IR leakage of the colour pixels,
 +	 * either one value or "r,g,b" (default 0.28,0.32,0.24, measured on the
 +	 * OV01A1S of a Dell Latitude 9420 in IR-rich daylight).
@@ -731,25 +1327,31 @@ index c73a16c..351c735 100644
 +		}
 +	}
 +	if (rgbIr) {
-+		LOG(SoftwareIsp, Info)
-+			<< "RGB-IR sensor " << sensor->model()
-+			<< ", using the CPU debayer";
++		LOG(SoftwareIsp, Info) << "RGB-IR sensor " << sensor->model();
 +		stats->setRgbIr(true, irCoefQ8);
 +	}
++	bool gpuAllowed = true;
++	if (const char *env = utils::secure_getenv("LIBCAMERA_SOFTISP_GPU"))
++		gpuAllowed = std::string(env) != "0";
 +
  #if HAVE_DEBAYER_EGL
  	const GlobalConfiguration &configuration = cm._d()->configuration();
  	std::optional<std::string> softISPMode = configuration.option<std::string>({ "software_isp", "mode" });
-@@ -119,7 +158,7 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+@@ -119,9 +160,11 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
  		}
  	}
  
 -	if (!softISPMode || softISPMode == "gpu") {
-+	if (!rgbIr && (!softISPMode || softISPMode == "gpu")) {
++	if (gpuAllowed && (!softISPMode || softISPMode == "gpu")) {
  		if (eGL::isAvailable()) {
- 			debayer_ = std::make_unique<DebayerEGL>(std::move(stats), cm);
+-			debayer_ = std::make_unique<DebayerEGL>(std::move(stats), cm);
++			auto gpu = std::make_unique<DebayerEGL>(std::move(stats), cm);
++			gpu->setRgbIr(rgbIr, irCoefQ8);
++			debayer_ = std::move(gpu);
  		} else {
-@@ -129,8 +168,11 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+ 			LOG(SoftwareIsp, Info)
+ 				<< "EGL not available, falling back to CPU debayer";
+@@ -129,8 +172,11 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
  	}
  
  #endif
@@ -764,7 +1366,7 @@ index c73a16c..351c735 100644
  	debayer_->inputBufferReady.connect(this, &SoftwareIsp::inputReady);
  	debayer_->outputBufferReady.connect(this, &SoftwareIsp::outputReady);
 diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
-index 7fb77ce..5d8bc67 100644
+index 7fb77ce..87a649c 100644
 --- a/src/libcamera/software_isp/swstats_cpu.cpp
 +++ b/src/libcamera/software_isp/swstats_cpu.cpp
 @@ -11,6 +11,8 @@
@@ -882,8 +1484,8 @@ index 7fb77ce..5d8bc67 100644
 +		sumShift_ = 2;
 +		stats0_ = &SwStatsCpu::statsRgbIr10Line0;
 +		stats2_ = &SwStatsCpu::statsRgbIr10Line2;
-+		/* only used by the GPU debayer, which is not used for RGB-IR */
-+		processFrame_ = &SwStatsCpu::processBayerFrame2;
++		/* whole-frame statistics, used by the GPU debayer */
++		processFrame_ = &SwStatsCpu::processRgbIrFrame;
 +		LOG(SwStatsCpu, Info)
 +			<< "RGB-IR 4x4 statistics, IR coefficients R/G/B "
 +			<< irCoefQ8_[0] / 256.0 << "/" << irCoefQ8_[1] / 256.0
@@ -894,3 +1496,38 @@ index 7fb77ce..5d8bc67 100644
  	if (bayerFormat.packing == BayerFormat::Packing::None &&
  	    setupStandardBayerOrder(bayerFormat.order) == 0) {
  		processFrame_ = &SwStatsCpu::processBayerFrame2;
+@@ -572,6 +678,34 @@ void SwStatsCpu::setWindow(const Rectangle &window)
+ 	window_.height &= ~(patternSize_.height - 1);
+ }
+ 
++/*
++ * RGB-IR 4x4: every block of 4 lines is "G R G B", "I G I G", "G B G R",
++ * "I G I G". The line functions read src[2] (colour line) and src[3] (IR
++ * line). ySkipMask_ skips every other block.
++ */
++void SwStatsCpu::processRgbIrFrame(MappedFrameBuffer &in)
++{
++	const uint8_t *src = in.planes()[0].data();
++	const uint8_t *linePointers[4] = {};
++
++	src += window_.y * stride_;
++
++	for (unsigned int y = 0; y + 3 < window_.height; y += 4) {
++		if (y & ySkipMask_) {
++			src += stride_ * 4;
++			continue;
++		}
++
++		linePointers[2] = src;
++		linePointers[3] = src + stride_;
++		(this->*stats0_)(linePointers, stats_[0]);
++		linePointers[2] = src + stride_ * 2;
++		linePointers[3] = src + stride_ * 3;
++		(this->*stats2_)(linePointers, stats_[0]);
++		src += stride_ * 4;
++	}
++}
++
+ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+ {
+ 	const uint8_t *src = in.planes()[0].data();

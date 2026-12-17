@@ -63,7 +63,7 @@ fi
 
 if [ "${1:-}" = "--capture" ]; then
 	echo "== Capture test (30 frames, nothing is saved)"
-	out="$(LIBCAMERA_LOG_LEVELS='*:ERROR' timeout -s INT 30 cam -c1 -C30 -s role=viewfinder,pixelformat=BGR888 2>&1)"
+	out="$(LIBCAMERA_LOG_LEVELS='*:ERROR' timeout -s INT 30 cam -c1 -C30 -s role=viewfinder,pixelformat=XRGB8888 2>&1)"
 	n="$(echo "$out" | grep -c 'seq:')"
 	fps="$(echo "$out" | grep -o '([0-9.]* fps)' | sort | uniq -c | sort -rn | head -1)"
 	[ "$n" -ge 30 ] && ok "$n frames, most common rate: $fps" || bad "only $n frames captured; close other camera apps and try again"

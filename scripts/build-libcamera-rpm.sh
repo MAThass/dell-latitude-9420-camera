@@ -77,7 +77,7 @@ if "%autosetup" not in spec:
 m = re.search(r"^Release:\s*(\S+?)%\{\?dist\}", spec, flags=re.M)
 version = re.search(r"^Version:\s*(\S+)", spec, flags=re.M).group(1)
 entry = (f"* {time.strftime('%a %b %d %Y')} Local build - {version}-{m.group(1)}\n"
-         "- OV01A1S (Dell Latitude 9420) RGB-IR support in the CPU software ISP\n\n")
+         "- OV01A1S (Dell Latitude 9420) RGB-IR support in the software ISP (GPU and CPU)\n\n")
 spec = spec.replace("%changelog\n", "%changelog\n" + entry, 1)
 open(spec_path, "w").write(spec)
 PY
