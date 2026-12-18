@@ -16,11 +16,24 @@
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/version.h>
 
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-fwnode.h>
+
+/*
+ * Linux 7.4 passes a struct v4l2_subdev_client_info to the set_fmt,
+ * get_selection and set_selection pad operations. This file is built out of
+ * tree for 7.3 and later kernels, so the extra argument is added only where
+ * the kernel has it.
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+#define OV01A10_PAD_CLIENT const struct v4l2_subdev_client_info *client,
+#else
+#define OV01A10_PAD_CLIENT
+#endif
 
 #define OV01A10_LINK_FREQ_400MHZ	400000000ULL
 #define OV01A10_SCLK			80000000LL
@@ -657,7 +670,7 @@ static void ov01a10_update_blank_ctrls(struct ov01a10 *ov01a10,
 	__v4l2_ctrl_modify_range(ov01a10->hblank, hblank, hblank, 1, hblank);
 }
 
-static int ov01a10_set_format(struct v4l2_subdev *sd,
+static int ov01a10_set_format(struct v4l2_subdev *sd, OV01A10_PAD_CLIENT
 			      struct v4l2_subdev_state *sd_state,
 			      struct v4l2_subdev_format *fmt)
 {
@@ -738,7 +751,7 @@ static int ov01a10_enum_frame_size(struct v4l2_subdev *sd,
 	return 0;
 }
 
-static int ov01a10_get_selection(struct v4l2_subdev *sd,
+static int ov01a10_get_selection(struct v4l2_subdev *sd, OV01A10_PAD_CLIENT
 				 struct v4l2_subdev_state *state,
 				 struct v4l2_subdev_selection *sel)
 {
@@ -770,7 +783,7 @@ static int ov01a10_get_selection(struct v4l2_subdev *sd,
 	return -EINVAL;
 }
 
-static int ov01a10_set_selection(struct v4l2_subdev *sd,
+static int ov01a10_set_selection(struct v4l2_subdev *sd, OV01A10_PAD_CLIENT
 				 struct v4l2_subdev_state *sd_state,
 				 struct v4l2_subdev_selection *sel)
 {
