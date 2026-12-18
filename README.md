@@ -53,7 +53,8 @@ kernel/patches/         the same changes as patches against Linux 7.3.9
 kernel/dkms.conf        DKMS configuration (with kernel/Kbuild)
 libcamera/              patch against libcamera 0.7.2
 scripts/                build, install, uninstall and check scripts
-tools/                  developer tools (raw frame preview, IR and flicker statistics)
+tools/                  developer tools (raw frame preview, IR and flicker statistics,
+                        lens shading calibration)
 LICENSES/               license texts
 .github/                bug report form and build check workflow
 ```
@@ -165,10 +166,26 @@ Set them for PipeWire or for a single program, e.g.
 | `LIBCAMERA_SOFTISP_IR_COEF` | `0.28,0.32,0.24` | how much infrared the R, G, B pixels see (one value or `r,g,b`, 0 to 4) |
 | `LIBCAMERA_SOFTISP_TNR` | on | `0` turns the temporal noise filter off |
 | `LIBCAMERA_SOFTISP_TNR_MOTION` | `12` | motion threshold of the noise filter; lower reacts faster to motion, higher removes more flicker |
-| `LIBCAMERA_SOFTISP_GPU` | on | `0` does the image processing on the CPU instead of the GPU (same picture, much higher CPU load) |
+| `LIBCAMERA_SOFTISP_GPU` | on | `0` does the image processing on the CPU instead of the GPU (simpler processing, see below, and much higher CPU load) |
+| `LIBCAMERA_SOFTISP_AWB_GREY` | `12` | white balance uses only areas whose colour is within this many percent of grey (1 to 100); higher is closer to "grey world" |
 
-The default contrast (1.25) is set in
-`/usr/share/libcamera/ipa/simple/ov01a1s.yaml`.
+These apply to the GPU path only:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LIBCAMERA_SOFTISP_LUMA_NR` | `1.0` | strength of the spatial noise filter of the brightness; `0` turns it off |
+| `LIBCAMERA_SOFTISP_CHROMA_NR` | `2.0` | strength of the colour noise filter; `0` turns it off |
+| `LIBCAMERA_SOFTISP_SHARPEN` | `1.2` | sharpening amount (0 to 4); `0` turns it off |
+| `LIBCAMERA_SOFTISP_SHARPEN_CORING` | `2.0` | details smaller than this part of the noise are not sharpened; higher gives a smoother, softer picture |
+| `LIBCAMERA_SOFTISP_CHROMA_FADE` | `32` | below this brightness (10-bit units above black) the colour fades to grey, which hides colour noise in the dark |
+| `LIBCAMERA_SOFTISP_DPC` | on | `0` turns off the correction of single bright or dark (defective) pixels |
+| `LIBCAMERA_SOFTISP_EDGE_GREEN` | on | `0` turns off edge-directed interpolation of green |
+| `LIBCAMERA_SOFTISP_TNR_DILATE` | on | `0`: motion in a neighbouring area does not stop the temporal noise filter |
+
+The tuning file `/usr/share/libcamera/ipa/simple/ov01a1s.yaml` sets the
+contrast (1.25), the saturation (1.25), the white balance smoothing and,
+once measured, the lens shading correction. To measure the lens shading,
+see `tools/calibrate_lsc.py`.
 
 ### Status
 
@@ -180,7 +197,12 @@ Works:
 - image processing runs on the integrated GPU (Iris Xe, OpenGL ES 3.0): a
   300-frame capture with `cam` used 0.8 s of CPU time, against 8.1 s with
   `LIBCAMERA_SOFTISP_GPU=0` (about 7 % instead of 70 % of one core at
-  30 fps). Both give the same picture.
+  30 fps);
+- on the GPU the picture also gets defective pixel correction, spatial
+  noise filters for brightness and colour, and sharpening without halos.
+  The CPU path does only the debayer, IR subtraction and temporal noise
+  filter, so its picture is noisier and softer;
+- tested with Microsoft Teams and Google Meet in Firefox.
 
 Known issues:
 - after suspend the camera may deliver no frames for a few minutes
@@ -189,7 +211,10 @@ Known issues:
 - the GPU path gives only 32-bit formats (`XRGB8888`, `XBGR8888` and their
   alpha variants); a program that insists on 24-bit `BGR888`/`RGB888` needs
   `LIBCAMERA_SOFTISP_GPU=0`;
-- in dim light the sensor runs at its maximum gain, so the picture is grainy;
+- in dim light the sensor runs at its maximum gain, so the picture is
+  grainy and darker than on Windows;
+- the lens shading (darker corners) is not corrected yet: it needs a
+  flat-field measurement with `tools/calibrate_lsc.py`;
 - only one stream at a time; asking for a processed and a raw stream
   together can leave the camera stuck for about a minute;
 - the raw format (`SGRBG10_CSI2P`) runs at 10 fps; applications use the
@@ -213,18 +238,6 @@ Fedora kernel (stable and rawhide) and rebuilds Fedora's current libcamera
 with the patch. A failed run means a new kernel or libcamera needs the
 sources updated. GitHub pauses scheduled runs after 60 days without
 activity in the repository; they can be restarted in the Actions tab.
-
-### Security
-
-The changes were reviewed for security:
-- the kernel patches add no new interfaces for programs (no new device
-  files, sysfs entries or ioctls); they only change what happens at boot,
-  and the quirk applies only when the DMI vendor and product match exactly;
-- in libcamera all reads stay inside the image buffer, all table indexes are
-  clamped, invalid environment values (`nan`, `inf`) are rejected, and the
-  code ran without errors under UBSan with `_GLIBCXX_ASSERTIONS`;
-- the install scripts run as root files from your home folder: run them only
-  from a copy you trust, right after building.
 
 ### Credits
 
@@ -299,7 +312,8 @@ kernel/patches/         te same zmiany jako łatki do Linuksa 7.3.9
 kernel/dkms.conf        konfiguracja DKMS (razem z kernel/Kbuild)
 libcamera/              łatka do libcamera 0.7.2
 scripts/                skrypty budowania, instalacji, odinstalowania i sprawdzania
-tools/                  narzędzia dla programistów (podgląd surowej klatki, statystyki IR i migotania)
+tools/                  narzędzia dla programistów (podgląd surowej klatki, statystyki IR
+                        i migotania, pomiar winietowania)
 LICENSES/               teksty licencji
 .github/                formularz zgłoszenia błędu i workflow sprawdzania kompilacji
 ```
@@ -414,10 +428,25 @@ Ustawia się je dla PipeWire albo dla jednego programu, np.
 | `LIBCAMERA_SOFTISP_IR_COEF` | `0.28,0.32,0.24` | ile podczerwieni widzą piksele R, G, B (jedna wartość albo `r,g,b`, od 0 do 4) |
 | `LIBCAMERA_SOFTISP_TNR` | włączone | `0` wyłącza filtr czasowy szumu |
 | `LIBCAMERA_SOFTISP_TNR_MOTION` | `12` | próg ruchu filtra szumu: niższy szybciej reaguje na ruch, wyższy mocniej usuwa migotanie |
-| `LIBCAMERA_SOFTISP_GPU` | włączone | `0` przenosi obróbkę obrazu z karty graficznej na procesor (ten sam obraz, dużo większe obciążenie procesora) |
+| `LIBCAMERA_SOFTISP_GPU` | włączone | `0` przenosi obróbkę obrazu z karty graficznej na procesor (prostsza obróbka, patrz niżej, i dużo większe obciążenie procesora) |
+| `LIBCAMERA_SOFTISP_AWB_GREY` | `12` | balans bieli bierze pod uwagę tylko miejsca, których kolor różni się od szarego o najwyżej tyle procent (od 1 do 100); więcej to bliżej metody „szarego świata” |
 
-Domyślny kontrast (1,25) jest ustawiony w
-`/usr/share/libcamera/ipa/simple/ov01a1s.yaml`.
+Te działają tylko na karcie graficznej:
+
+| Zmienna | Domyślnie | Znaczenie |
+|---|---|---|
+| `LIBCAMERA_SOFTISP_LUMA_NR` | `1.0` | siła przestrzennego filtra szumu jasności; `0` go wyłącza |
+| `LIBCAMERA_SOFTISP_CHROMA_NR` | `2.0` | siła filtra szumu kolorów; `0` go wyłącza |
+| `LIBCAMERA_SOFTISP_SHARPEN` | `1.2` | siła wyostrzania (od 0 do 4); `0` je wyłącza |
+| `LIBCAMERA_SOFTISP_SHARPEN_CORING` | `2.0` | szczegóły mniejsze niż ta część szumu nie są wyostrzane; więcej daje gładszy, mniej ostry obraz |
+| `LIBCAMERA_SOFTISP_CHROMA_FADE` | `32` | poniżej tej jasności (jednostki 10-bitowe ponad czernią) kolor przechodzi w szarość, co ukrywa kolorowy szum w ciemnych miejscach |
+| `LIBCAMERA_SOFTISP_DPC` | włączone | `0` wyłącza poprawianie pojedynczych jasnych lub ciemnych (wadliwych) pikseli |
+| `LIBCAMERA_SOFTISP_EDGE_GREEN` | włączone | `0` wyłącza interpolację zieleni wzdłuż krawędzi |
+| `LIBCAMERA_SOFTISP_TNR_DILATE` | włączone | `0`: ruch w sąsiednim obszarze nie wyłącza filtra czasowego szumu |
+
+Plik strojenia `/usr/share/libcamera/ipa/simple/ov01a1s.yaml` ustawia
+kontrast (1,25), nasycenie (1,25), wygładzanie balansu bieli oraz, po
+pomiarze, korekcję winietowania. Jak ją zmierzyć: `tools/calibrate_lsc.py`.
 
 ### Stan
 
@@ -429,7 +458,13 @@ Działa:
 - obróbka obrazu działa na zintegrowanej karcie graficznej (Iris Xe,
   OpenGL ES 3.0): nagranie 300 klatek przez `cam` zajęło 0,8 s czasu
   procesora, a z `LIBCAMERA_SOFTISP_GPU=0` 8,1 s (około 7 % zamiast 70 %
-  jednego rdzenia przy 30 fps). Obraz jest w obu przypadkach taki sam.
+  jednego rdzenia przy 30 fps);
+- na karcie graficznej obraz dostaje też poprawianie wadliwych pikseli,
+  przestrzenne filtry szumu jasności i kolorów oraz wyostrzanie bez
+  obwódek. Ścieżka na procesorze robi tylko debayer, odejmowanie
+  podczerwieni i filtr czasowy szumu, więc jej obraz jest bardziej
+  zaszumiony i mniej ostry;
+- sprawdzone z Microsoft Teams i Google Meet w Firefoksie.
 
 Znane problemy:
 - po uśpieniu laptopa kamera może przez kilka minut nie podawać obrazu (w
@@ -438,7 +473,10 @@ Znane problemy:
   odmiany z kanałem alfa); program, który wymaga 24-bitowego
   `BGR888`/`RGB888`, potrzebuje `LIBCAMERA_SOFTISP_GPU=0`;
 - przy słabym świetle sensor pracuje na maksymalnym wzmocnieniu, więc obraz
-  jest ziarnisty;
+  jest ziarnisty i ciemniejszy niż w Windows;
+- winietowanie (ciemniejsze rogi) nie jest jeszcze poprawiane: wymaga
+  pomiaru na równomiernie oświetlonej białej powierzchni przez
+  `tools/calibrate_lsc.py`;
 - tylko jeden strumień naraz; zażądanie jednocześnie obrazu przetworzonego i
   surowego może zablokować kamerę na około minutę;
 - format surowy (`SGRBG10_CSI2P`) działa w 10 fps; aplikacje używają
@@ -464,21 +502,7 @@ albo nowa libcamera wymaga aktualizacji źródeł. GitHub wstrzymuje
 zaplanowane uruchomienia po 60 dniach bez aktywności w repozytorium; można
 je wznowić w zakładce Actions.
 
-### Bezpieczeństwo
-
-Zmiany przeszły przegląd bezpieczeństwa:
-- łatki jądra nie dodają nowych interfejsów dla programów (nowych plików
-  urządzeń, wpisów sysfs ani ioctl); zmieniają tylko to, co dzieje się przy
-  starcie, a wyjątek działa tylko przy dokładnej zgodności producenta i
-  modelu z DMI;
-- w libcamera wszystkie odczyty mieszczą się w buforze obrazu, wszystkie
-  indeksy tablic są ograniczone, nieprawidłowe wartości zmiennych (`nan`,
-  `inf`) są odrzucane, a kod działał bez błędów pod UBSan z
-  `_GLIBCXX_ASSERTIONS`;
-- skrypty instalacyjne uruchamiają jako root pliki z Twojego katalogu
-  domowego: używaj ich tylko z zaufanej kopii, zaraz po zbudowaniu.
-
-### Podziękowania
+### Twórcy
 
 - Wartości rejestrów OV01A1S pochodzą z zewnętrznego sterownika Intela
   ([intel/ipu6-drivers](https://github.com/intel/ipu6-drivers)).
