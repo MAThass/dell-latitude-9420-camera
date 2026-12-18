@@ -183,9 +183,9 @@ These apply to the GPU path only:
 | `LIBCAMERA_SOFTISP_TNR_DILATE` | on | `0`: motion in a neighbouring area does not stop the temporal noise filter |
 
 The tuning file `/usr/share/libcamera/ipa/simple/ov01a1s.yaml` sets the
-contrast (1.25), the saturation (1.25), the white balance smoothing and,
-once measured, the lens shading correction. To measure the lens shading,
-see `tools/calibrate_lsc.py`.
+contrast (1.25), the saturation (1.25), the white balance smoothing and
+the lens shading (vignetting) correction. The correction was measured on
+one Latitude 9420; to measure your own camera, see `tools/calibrate_lsc.py`.
 
 ### Status
 
@@ -198,8 +198,9 @@ Works:
   300-frame capture with `cam` used 0.8 s of CPU time, against 8.1 s with
   `LIBCAMERA_SOFTISP_GPU=0` (about 7 % instead of 70 % of one core at
   30 fps);
-- on the GPU the picture also gets defective pixel correction, spatial
-  noise filters for brightness and colour, and sharpening without halos.
+- on the GPU the picture also gets defective pixel correction, lens
+  shading correction, spatial noise filters for brightness and colour, and
+  sharpening without halos.
   The CPU path does only the debayer, IR subtraction and temporal noise
   filter, so its picture is noisier and softer;
 - tested with Microsoft Teams and Google Meet in Firefox.
@@ -213,8 +214,9 @@ Known issues:
   `LIBCAMERA_SOFTISP_GPU=0`;
 - in dim light the sensor runs at its maximum gain, so the picture is
   grainy and darker than on Windows;
-- the lens shading (darker corners) is not corrected yet: it needs a
-  flat-field measurement with `tools/calibrate_lsc.py`;
+- the lens corners get only about a quarter of the light of the centre;
+  the correction brightens them, so in a dark room the edges of the
+  picture are grainier than the centre;
 - only one stream at a time; asking for a processed and a raw stream
   together can leave the camera stuck for about a minute;
 - the raw format (`SGRBG10_CSI2P`) runs at 10 fps; applications use the
@@ -445,8 +447,9 @@ Te działają tylko na karcie graficznej:
 | `LIBCAMERA_SOFTISP_TNR_DILATE` | włączone | `0`: ruch w sąsiednim obszarze nie wyłącza filtra czasowego szumu |
 
 Plik strojenia `/usr/share/libcamera/ipa/simple/ov01a1s.yaml` ustawia
-kontrast (1,25), nasycenie (1,25), wygładzanie balansu bieli oraz, po
-pomiarze, korekcję winietowania. Jak ją zmierzyć: `tools/calibrate_lsc.py`.
+kontrast (1,25), nasycenie (1,25), wygładzanie balansu bieli oraz
+korekcję winietowania. Korekcja została zmierzona na jednym egzemplarzu
+Latitude 9420; jak zmierzyć własną kamerę: `tools/calibrate_lsc.py`.
 
 ### Stan
 
@@ -460,8 +463,8 @@ Działa:
   procesora, a z `LIBCAMERA_SOFTISP_GPU=0` 8,1 s (około 7 % zamiast 70 %
   jednego rdzenia przy 30 fps);
 - na karcie graficznej obraz dostaje też poprawianie wadliwych pikseli,
-  przestrzenne filtry szumu jasności i kolorów oraz wyostrzanie bez
-  obwódek. Ścieżka na procesorze robi tylko debayer, odejmowanie
+  korekcję winietowania, przestrzenne filtry szumu jasności i kolorów oraz
+  wyostrzanie bez obwódek. Ścieżka na procesorze robi tylko debayer, odejmowanie
   podczerwieni i filtr czasowy szumu, więc jej obraz jest bardziej
   zaszumiony i mniej ostry;
 - sprawdzone z Microsoft Teams i Google Meet w Firefoksie.
@@ -474,9 +477,9 @@ Znane problemy:
   `BGR888`/`RGB888`, potrzebuje `LIBCAMERA_SOFTISP_GPU=0`;
 - przy słabym świetle sensor pracuje na maksymalnym wzmocnieniu, więc obraz
   jest ziarnisty i ciemniejszy niż w Windows;
-- winietowanie (ciemniejsze rogi) nie jest jeszcze poprawiane: wymaga
-  pomiaru na równomiernie oświetlonej białej powierzchni przez
-  `tools/calibrate_lsc.py`;
+- do rogów obiektywu dociera tylko około jednej czwartej światła ze
+  środka; korekcja je rozjaśnia, więc w ciemnym pokoju brzegi obrazu są
+  bardziej ziarniste niż środek;
 - tylko jeden strumień naraz; zażądanie jednocześnie obrazu przetworzonego i
   surowego może zablokować kamerę na około minutę;
 - format surowy (`SGRBG10_CSI2P`) działa w 10 fps; aplikacje używają

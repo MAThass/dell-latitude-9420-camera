@@ -51,7 +51,7 @@ index d9d0d9b..66c80a5 100644
  
  } /* namespace libcamera */
 diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
-index 5518709..bbd8831 100644
+index 5518709..436fb76 100644
 --- a/include/libcamera/internal/software_isp/swstats_cpu.h
 +++ b/include/libcamera/internal/software_isp/swstats_cpu.h
 @@ -11,6 +11,8 @@
@@ -63,7 +63,7 @@ index 5518709..bbd8831 100644
  #include <stdint.h>
  #include <vector>
  
-@@ -52,6 +54,30 @@ public:
+@@ -52,6 +54,49 @@ public:
  
  	const Size &patternSize() { return patternSize_; }
  
@@ -83,6 +83,25 @@ index 5518709..bbd8831 100644
 +		awbGainBQ8_ = static_cast<int>(std::clamp(b, 0.0f, 16.0f) * 256.0f);
 +	}
 +
++	/*
++	 * RGB-IR: the lens shading correction the GPU debayer applies, gain =
++	 * 1 + k2 r^2 + k4 r^4 per channel (G, R, B, IR), r^2 = distance^2 from
++	 * the centre (input coordinates) times invR2. The statistics apply it
++	 * too, so that exposure and white balance see the corrected picture.
++	 */
++	void setLensShading(const std::array<float, 4> &k2, const std::array<float, 4> &k4,
++			    float cx, float cy, float invR2)
++	{
++		lscK2_ = k2;
++		lscK4_ = k4;
++		lscCx_ = cx;
++		lscCy_ = cy;
++		lscInvR2_ = invR2;
++		lscOn_ = false;
++		for (unsigned int i = 0; i < 4; i++)
++			lscOn_ |= k2[i] != 0.0f || k4[i] != 0.0f;
++	}
++
 +	void setRgbIr(bool enable, const std::array<unsigned int, 3> &irCoefQ8)
 +	{
 +		rgbIr_ = enable;
@@ -94,7 +113,7 @@ index 5518709..bbd8831 100644
  	int configure(const StreamConfiguration &inputCfg, unsigned int statsBufferCount = 1);
  	void setWindow(const Rectangle &window);
  	void startFrame(uint32_t frame);
-@@ -102,7 +128,12 @@ private:
+@@ -102,7 +147,12 @@ private:
  	void statsBGGR12PLine0(const uint8_t *src[], SwIspStats &stats);
  	void statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats);
  
@@ -107,7 +126,7 @@ index 5518709..bbd8831 100644
  
  	processFrameFn processFrame_;
  
-@@ -121,6 +152,14 @@ private:
+@@ -121,6 +171,23 @@ private:
  	unsigned int stride_;
  	unsigned int sumShift_;
  
@@ -116,6 +135,15 @@ index 5518709..bbd8831 100644
 +	/* White balance gains of the current frame, Q8, for the grey test */
 +	int awbGainRQ8_ = 256;
 +	int awbGainBQ8_ = 256;
++	/* Lens shading, see setLensShading(); lscDy2_ is set per line */
++	bool lscOn_ = false;
++	std::array<float, 4> lscK2_ = {};
++	std::array<float, 4> lscK4_ = {};
++	float lscCx_ = 0.0f;
++	float lscCy_ = 0.0f;
++	float lscInvR2_ = 0.0f;
++	float lscDy2_ = 0.0f;
++	void rgbIrShade(int &r, int &g, int &b, int &ir, unsigned int x) const;
 +	/* Grey tolerance, Q8 of G (LIBCAMERA_SOFTISP_AWB_GREY, percent) */
 +	int greyTolQ8_ = 31;
 +
@@ -437,10 +465,10 @@ index 92795ee..c5401a5 100644
  
 diff --git a/src/ipa/simple/data/ov01a1s.yaml b/src/ipa/simple/data/ov01a1s.yaml
 new file mode 100644
-index 0000000..36275b5
+index 0000000..659a5bc
 --- /dev/null
 +++ b/src/ipa/simple/data/ov01a1s.yaml
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,32 @@
 +# SPDX-License-Identifier: CC0-1.0
 +#
 +# OmniVision OV01A1S (RGB-IR 4x4), Dell Latitude 9420.
@@ -462,11 +490,12 @@ index 0000000..36275b5
 +          ccm: [ 1, 0, 0,
 +                 0, 1, 0,
 +                 0, 0, 1 ]
-+  # Lens shading (vignetting) correction, measured with
-+  # tools/calibrate_lsc.py; applied by the GPU debayer only.
-+  # - LensShading:
-+  #     k2: [ g, r, b, ir ]
-+  #     k4: [ g, r, b, ir ]
++  # Lens shading (vignetting) correction, gain = 1 + k2 r^2 + k4 r^4 for
++  # G, R, B, IR (r = 1 in the corners), measured with tools/calibrate_lsc.py
++  # on a flat field; applied by the GPU debayer only.
++  - LensShading:
++      k2: [ 2.2281, 2.2109, 1.9639, 1.9405 ]
++      k4: [ 0.5046, 0.6242, 0.4426, 0.2380 ]
 +  - Adjust:
 +      contrast: 1.25
 +      saturation: 1.25
@@ -509,10 +538,10 @@ index c409ff9..a282102 100644
  # Generate header from shaders
 diff --git a/src/libcamera/shaders/rgbir.frag b/src/libcamera/shaders/rgbir.frag
 new file mode 100644
-index 0000000..8ca9600
+index 0000000..b6032e0
 --- /dev/null
 +++ b/src/libcamera/shaders/rgbir.frag
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,282 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * RGB-IR 4x4 debayer for the OV01A1S, GPU pass 1 of 0..2. Integer
@@ -665,7 +694,9 @@ index 0000000..8ca9600
 +	 * Twice the own threshold: four neighbours are checked, noise alone
 +	 * must not mark many groups as moving.
 +	 */
-+	return abs(ga - ref) > 2 * (tnr_motion + max(ga - ir_black, 0) / 16);
++	/* Lens shading amplifies the noise too: sqrt(gain) on the thresholds */
++	float ns = sqrt(lscGain(float(x0) + 1.5, float(y)).x);
++	return abs(ga - ref) > int(2.0 * ns * float(tnr_motion + max(ga - ir_black, 0) / 16));
 +}
 +
 +/*
@@ -725,6 +756,8 @@ index 0000000..8ca9600
 +		}
 +	}
 +	vec4 gain = lscGain(float(x0) + 1.5, float(y));
++	/* Noise scale of the lens shading gain, for the noise thresholds */
++	float ns = sqrt(gain.x);
 +	int ga = shade(sum[G] / num[G], gain.x);
 +	int ra = shade(sum[R] / num[R], gain.y);
 +	int ba = shade(sum[B] / num[B], gain.z);
@@ -755,7 +788,7 @@ index 0000000..8ca9600
 +	if (tnr_mode != 0) {
 +		prev = texelFetch(state_in, out_pos, 0);
 +		if (!moving) {
-+			int thr = tnr_motion + max(ga - ir_black, 0) / 16;
++			int thr = int(ns * float(tnr_motion + max(ga - ir_black, 0) / 16));
 +			moving = abs(ga - prev.z) > thr;
 +		}
 +		if (!moving && tnr_dilate != 0)
@@ -763,8 +796,8 @@ index 0000000..8ca9600
 +				 groupMoved(x0, y - 1) || groupMoved(x0, y + 1);
 +		if (!moving) {
 +			ref = prev.z + tdiv(ga - prev.z, 1 << kGroupShift);
-+			dR = temporal(prev.x, dR, kChromaThr, kChromaShift);
-+			dB = temporal(prev.y, dB, kChromaThr, kChromaShift);
++			dR = temporal(prev.x, dR, int(ns * float(kChromaThr)), kChromaShift);
++			dB = temporal(prev.y, dB, int(ns * float(kChromaThr)), kChromaShift);
 +		}
 +		dR = clamp(dR, -1023, 1023);
 +		dB = clamp(dB, -1023, 1023);
@@ -781,7 +814,8 @@ index 0000000..8ca9600
 +	} else {
 +		g = irSubtract(gp, irAbove, ir_coef.g);
 +		if (!moving)
-+			g = temporal(prev.w, g, kLumaThr + max(g - ir_black, 0) / 8,
++			g = temporal(prev.w, g,
++				     int(ns * float(kLumaThr + max(g - ir_black, 0) / 8)),
 +				     kLumaShift);
 +		r = g + dR;
 +		b = g + dB;
@@ -887,10 +921,10 @@ index 0000000..b216681
 +}
 diff --git a/src/libcamera/shaders/rgbir_luma.frag b/src/libcamera/shaders/rgbir_luma.frag
 new file mode 100644
-index 0000000..ce41cad
+index 0000000..e1182af
 --- /dev/null
 +++ b/src/libcamera/shaders/rgbir_luma.frag
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,85 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * RGB-IR 4x4 debayer for the OV01A1S, GPU pass between rgbir.frag and
@@ -911,6 +945,20 @@ index 0000000..ce41cad
 +uniform ivec2 out_size;
 +uniform float black10;		/* black level, 10-bit units */
 +uniform float luma_sigma;	/* brightness tolerance, times the noise estimate */
++
++
++/* Lens shading of G (as in rgbir.frag): the noise grows with sqrt(gain) */
++uniform ivec2 win_offset;	/* input position of output pixel (0, 0) */
++uniform vec2 lsc_center;	/* input coordinates */
++uniform float lsc_inv_r2;
++uniform vec2 lsc_kg;		/* k2, k4 of G */
++
++float lscNoise(ivec2 p)
++{
++	vec2 d = vec2(p + win_offset) - lsc_center;
++	float r2 = dot(d, d) * lsc_inv_r2;
++	return sqrt(max(1.0 + lsc_kg.x * r2 + lsc_kg.y * r2 * r2, 0.01));
++}
 +
 +layout(location = 0) out int luma_out;
 +
@@ -944,7 +992,7 @@ index 0000000..ce41cad
 +	}
 +	g = clamp(g, mn2, mx2);
 +
-+	float n = sqrt(max(g - black10, 0.0) + 4.0);
++	float n = sqrt(max(g - black10, 0.0) + 4.0) * lscNoise(p);
 +	float sr = luma_sigma * n;
 +	float k = -0.5 / (sr * sr);
 +	float acc = 0.0, wsum = 0.0;
@@ -964,10 +1012,10 @@ index 0000000..ce41cad
 +}
 diff --git a/src/libcamera/shaders/rgbir_post.frag b/src/libcamera/shaders/rgbir_post.frag
 new file mode 100644
-index 0000000..f65446b
+index 0000000..81cd300
 --- /dev/null
 +++ b/src/libcamera/shaders/rgbir_post.frag
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,161 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * RGB-IR 4x4 debayer for the OV01A1S, GPU pass 2 of 0..2. Input: linear R, G,
@@ -1001,6 +1049,20 @@ index 0000000..f65446b
 +uniform vec3 blacklevel;
 +uniform float gamma;
 +uniform float contrastExp;
++
++/* Lens shading of G (as in rgbir.frag): the noise grows with sqrt(gain) */
++uniform ivec2 win_offset;	/* input position of output pixel (0, 0) */
++uniform vec2 lsc_center;	/* input coordinates */
++uniform float lsc_inv_r2;
++uniform vec2 lsc_kg;		/* k2, k4 of G */
++
++float lscNoise(ivec2 p)
++{
++	vec2 d = vec2(p + win_offset) - lsc_center;
++	float r2 = dot(d, d) * lsc_inv_r2;
++	return sqrt(max(1.0 + lsc_kg.x * r2 + lsc_kg.y * r2 * r2, 0.01));
++}
++
 +
 +out vec4 frag_color;
 +
@@ -1038,7 +1100,7 @@ index 0000000..f65446b
 +		rgb10 = vec3(1023.0);
 +	} else {
 +		float g = luma(p);
-+		float n = noise(g);
++		float n = noise(g) * lscNoise(p);
 +
 +		/*
 +		 * Gaussian blur over 5x5 (sigma 1.5, boosts fine and medium
@@ -1620,7 +1682,7 @@ index 5281c65..168580a 100644
  	static constexpr unsigned int kMaxThreads = 8;
  	static constexpr unsigned int kDefaultThreads = 2;
 diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
-index 02651fe..1c47afc 100644
+index 02651fe..1dbb3cb 100644
 --- a/src/libcamera/software_isp/debayer_egl.cpp
 +++ b/src/libcamera/software_isp/debayer_egl.cpp
 @@ -11,6 +11,9 @@
@@ -1696,7 +1758,7 @@ index 02651fe..1c47afc 100644
  int DebayerEGL::configure(const StreamConfiguration &inputCfg,
  			  const std::vector<std::reference_wrapper<const StreamConfiguration>> &outputCfgs,
  			  [[maybe_unused]] bool ccmEnabled)
-@@ -348,6 +384,419 @@ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+@@ -348,6 +384,441 @@ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
  	inputBufferCount_ = inputCfg.bufferCount;
  	outputBufferCount_ = outputCfg.bufferCount;
  
@@ -1726,6 +1788,18 @@ index 02651fe..1c47afc 100644
 +	}
 +
 +	return 0;
++}
++
++/* Lens shading uniforms of the noise estimate in the luma and post passes */
++void DebayerEGL::setLscNoiseValues(GLint winOffset, GLint center, GLint invR2, GLint kg,
++				   const DebayerParams &params)
++{
++	const float cx = width_ / 2.0f;
++	const float cy = height_ / 2.0f;
++	glUniform2i(winOffset, window_.x, window_.y);
++	glUniform2f(center, cx, cy);
++	glUniform1f(invR2, 1.0f / (cx * cx + cy * cy));
++	glUniform2f(kg, params.lensShadingK2[0], params.lensShadingK4[0]);
 +}
 +
 +int DebayerEGL::linkRgbIrProgram(GLuint &program, Span<const unsigned char> fragment,
@@ -1804,6 +1878,10 @@ index 02651fe..1c47afc 100644
 +	luma_.outSize = glGetUniformLocation(lumaProgramId_, "out_size");
 +	luma_.black = glGetUniformLocation(lumaProgramId_, "black10");
 +	luma_.sigma = glGetUniformLocation(lumaProgramId_, "luma_sigma");
++	luma_.winOffset = glGetUniformLocation(lumaProgramId_, "win_offset");
++	luma_.lscCenter = glGetUniformLocation(lumaProgramId_, "lsc_center");
++	luma_.lscInvR2 = glGetUniformLocation(lumaProgramId_, "lsc_inv_r2");
++	luma_.lscKg = glGetUniformLocation(lumaProgramId_, "lsc_kg");
 +	postLumaUniform_ = glGetUniformLocation(postProgramId_, "luma_in");
 +
 +	dpc_.vertex = glGetAttribLocation(dpcProgramId_, "vertexIn");
@@ -1824,6 +1902,10 @@ index 02651fe..1c47afc 100644
 +	post_.blackLevel = glGetUniformLocation(postProgramId_, "blacklevel");
 +	post_.gamma = glGetUniformLocation(postProgramId_, "gamma");
 +	post_.contrastExp = glGetUniformLocation(postProgramId_, "contrastExp");
++	post_.winOffset = glGetUniformLocation(postProgramId_, "win_offset");
++	post_.lscCenter = glGetUniformLocation(postProgramId_, "lsc_center");
++	post_.lscInvR2 = glGetUniformLocation(postProgramId_, "lsc_inv_r2");
++	post_.lscKg = glGetUniformLocation(postProgramId_, "lsc_kg");
 +
 +	egl_.useProgram(programId_);
 +	err = glGetError();
@@ -2007,6 +2089,7 @@ index 02651fe..1c47afc 100644
 +	glUniform3f(post_.awb, params.gains[0], params.gains[1], params.gains[2]);
 +	glUniform1f(post_.gamma, params.gamma);
 +	glUniform1f(post_.contrastExp, params.contrastExp);
++	setLscNoiseValues(post_.winOffset, post_.lscCenter, post_.lscInvR2, post_.lscKg, params);
 +}
 +
 +int DebayerEGL::debayerRgbIrGPU(eGLImage &eglImageIn, eGLImage &eglImageOut, const DebayerParams &params)
@@ -2088,6 +2171,7 @@ index 02651fe..1c47afc 100644
 +	glUniform2i(luma_.outSize, outputSize_.width, outputSize_.height);
 +	glUniform1f(luma_.black, params.blackLevel.g() * 1024.0f);
 +	glUniform1f(luma_.sigma, lumaSigma_);
++	setLscNoiseValues(luma_.winOffset, luma_.lscCenter, luma_.lscInvR2, luma_.lscKg, params);
 +	glDrawArrays(GL_TRIANGLE_FAN, 0, DEBAYER_OPENGL_COORDS);
 +
 +	/* Pass 2: sharpening, colour filter, colour pipeline into the output */
@@ -2116,7 +2200,7 @@ index 02651fe..1c47afc 100644
  	return 0;
  }
  
-@@ -604,6 +1053,9 @@ int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const Debaye
+@@ -604,6 +1075,9 @@ int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const Debaye
  	if (!eglImageOut)
  		return -ENOMEM;
  
@@ -2126,15 +2210,21 @@ index 02651fe..1c47afc 100644
  	egl_.attachTextureToFBO(*eglImageOut);
  	setShaderVariableValues(*eglImageIn, params);
  
-@@ -656,6 +1108,7 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+@@ -656,6 +1130,13 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
  			inDmaSyncer.emplace(input->planes()[0].fd, DmaSyncer::SyncType::Read);
  			inMapped.emplace(input, MappedFrameBuffer::MapFlag::Read);
  		}
 +		stats_->setAwbGains(params.gains.r(), params.gains.b());
++		if (rgbIr_) {
++			const float cx = width_ / 2.0f;
++			const float cy = height_ / 2.0f;
++			stats_->setLensShading(params.lensShadingK2, params.lensShadingK4,
++					       cx, cy, 1.0f / (cx * cx + cy * cy));
++		}
  		stats_->processFrame(frame, 0, inMapped.value());
  	}
  	inDmaSyncer.reset();
-@@ -685,6 +1138,12 @@ int DebayerEGL::start()
+@@ -685,6 +1166,12 @@ int DebayerEGL::start()
  
  	LOG(Debayer, Debug) << "Available fragment shader texture units " << maxTextureImageUnits;
  
@@ -2147,7 +2237,7 @@ index 02651fe..1c47afc 100644
  	if (initBayerShaders(inputPixelFormat_, outputPixelFormat_))
  		return -EINVAL;
  
-@@ -695,6 +1154,7 @@ void DebayerEGL::stop()
+@@ -695,6 +1182,7 @@ void DebayerEGL::stop()
  {
  	eglImageOutCache_.clear();
  	eglImageInCache_.clear();
@@ -2156,7 +2246,7 @@ index 02651fe..1c47afc 100644
  	if (programId_)
  		glDeleteProgram(programId_);
 diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
-index d6223f3..8c58dea 100644
+index d6223f3..c304375 100644
 --- a/src/libcamera/software_isp/debayer_egl.h
 +++ b/src/libcamera/software_isp/debayer_egl.h
 @@ -9,6 +9,9 @@
@@ -2201,7 +2291,7 @@ index d6223f3..8c58dea 100644
  	int getShaderVariableLocations();
  	void setShaderVariableValues(eGLImage &eGLImageIn, const DebayerParams &params);
  	int debayerGPU(FrameBuffer *input, FrameBuffer *output, const DebayerParams &params, std::optional<MappedFrameBuffer> *mappedInputBuffer, std::optional<DmaSyncer> *inputBufferDmaSyncer);
-@@ -120,6 +143,68 @@ private:
+@@ -120,6 +143,72 @@ private:
  	GLint glFormat_;
  	unsigned int bytesPerPixel_;
  	uint32_t shaderStridePixels_;
@@ -2246,6 +2336,7 @@ index d6223f3..8c58dea 100644
 +	GLuint lumaFbo_ = 0;
 +	struct {
 +		GLint vertex, lin, outSize, black, sigma;
++		GLint winOffset, lscCenter, lscInvR2, lscKg;
 +	} luma_ = {};
 +	float lumaSigma_ = 1.0f;
 +	GLint postLumaUniform_ = -1;
@@ -2257,7 +2348,10 @@ index d6223f3..8c58dea 100644
 +	struct {
 +		GLint vertex, lin, outSize, black, sharpen, sharpenNoise, chromaSigma;
 +		GLint awb, ccm, blackLevel, gamma, contrastExp;
++		GLint winOffset, lscCenter, lscInvR2, lscKg;
 +	} post_ = {};
++	void setLscNoiseValues(GLint winOffset, GLint center, GLint invR2, GLint kg,
++			       const DebayerParams &params);
 +
 +	/* Tuning, LIBCAMERA_SOFTISP_* environment variables */
 +	float sharpen_ = 1.2f;
@@ -2358,7 +2452,7 @@ index c73a16c..31ab9f8 100644
  	debayer_->inputBufferReady.connect(this, &SoftwareIsp::inputReady);
  	debayer_->outputBufferReady.connect(this, &SoftwareIsp::outputReady);
 diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
-index 7fb77ce..3671704 100644
+index 7fb77ce..31501d6 100644
 --- a/src/libcamera/software_isp/swstats_cpu.cpp
 +++ b/src/libcamera/software_isp/swstats_cpu.cpp
 @@ -11,6 +11,8 @@
@@ -2370,7 +2464,7 @@ index 7fb77ce..3671704 100644
  #include <libcamera/base/log.h>
  
  #include <libcamera/stream.h>
-@@ -375,6 +377,110 @@ void SwStatsCpu::statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats)
+@@ -375,6 +377,132 @@ void SwStatsCpu::statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats)
  	SWSTATS_FINISH_LINE_STATS()
  }
  
@@ -2427,13 +2521,35 @@ index 7fb77ce..3671704 100644
 +		}                                                             \
 +	}
 +
++/*
++ * Lens shading of one sample (group at x on the current line), the same gain
++ * as the GPU debayer applies. ir is above black, the others include it.
++ */
++void SwStatsCpu::rgbIrShade(int &r, int &g, int &b, int &ir, unsigned int x) const
++{
++	const float dx = static_cast<float>(window_.x + x) + 1.5f - lscCx_;
++	const float r2 = (dx * dx + lscDy2_) * lscInvR2_;
++	const float r4 = r2 * r2;
++	auto gain = [&](unsigned int i) { return 1.0f + lscK2_[i] * r2 + lscK4_[i] * r4; };
++	auto shade = [](int v, float gn) {
++		return kRgbIrBlack10 + static_cast<int>(static_cast<float>(v - kRgbIrBlack10) * gn);
++	};
++	g = shade(g, gain(0));
++	r = shade(r, gain(1));
++	b = shade(b, gain(2));
++	ir = static_cast<int>(static_cast<float>(ir) * gain(3));
++}
++
 +#define SWSTATS_RGBIR_SAMPLE(rv, bv)                                          \
 +	{                                                                     \
 +		int ir = (r1[x] + r1[x + 2]) / 2 - kRgbIrBlack10;             \
 +		int rr = (rv);                                                \
 +		int gg = (r0[x] + r0[x + 2] + r1[x + 1] + r1[x + 3]) / 4;     \
 +		int bb = (bv);                                                \
-+		if (std::max({ rr, gg, bb }) >= kRgbIrSaturated10) {          \
++		const bool sat_ = std::max({ rr, gg, bb }) >= kRgbIrSaturated10; \
++		if (lscOn_ && !sat_)                                          \
++			rgbIrShade(rr, gg, bb, ir, x);                        \
++		if (sat_) {                                                   \
 +			rr = gg = bb = 1023;                                  \
 +		} else if (ir > 0) {                                          \
 +			rr = rgbIrSubtract(rr, ir, irCoefQ8_[0], kRgbIrBlack10); \
@@ -2481,7 +2597,7 @@ index 7fb77ce..3671704 100644
  /**
   * \brief Reset state to start statistics gathering for a new frame
   * \param[in] frame The frame number
-@@ -392,6 +498,9 @@ void SwStatsCpu::startFrame(uint32_t frame)
+@@ -392,6 +520,9 @@ void SwStatsCpu::startFrame(uint32_t frame)
  	for (auto &s : stats_) {
  		s.sum_ = RGB<uint64_t>({ 0, 0, 0 });
  		s.yHistogram.fill(0);
@@ -2491,7 +2607,7 @@ index 7fb77ce..3671704 100644
  	}
  }
  
-@@ -409,12 +518,27 @@ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+@@ -409,12 +540,27 @@ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
  	if (valid) {
  		sharedStats_->sum_ = RGB<uint64_t>({ 0, 0, 0 });
  		sharedStats_->yHistogram.fill(0);
@@ -2519,7 +2635,7 @@ index 7fb77ce..3671704 100644
  		sharedStats_->sum_ >>= sumShift_;
  	}
  
-@@ -473,6 +597,33 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int stat
+@@ -473,6 +619,33 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int stat
  	BayerFormat bayerFormat =
  		BayerFormat::fromPixelFormat(inputCfg.pixelFormat);
  
@@ -2553,7 +2669,7 @@ index 7fb77ce..3671704 100644
  	if (bayerFormat.packing == BayerFormat::Packing::None &&
  	    setupStandardBayerOrder(bayerFormat.order) == 0) {
  		processFrame_ = &SwStatsCpu::processBayerFrame2;
-@@ -572,6 +723,34 @@ void SwStatsCpu::setWindow(const Rectangle &window)
+@@ -572,6 +745,38 @@ void SwStatsCpu::setWindow(const Rectangle &window)
  	window_.height &= ~(patternSize_.height - 1);
  }
  
@@ -2575,9 +2691,13 @@ index 7fb77ce..3671704 100644
 +			continue;
 +		}
 +
++		float dy = static_cast<float>(window_.y + y) - lscCy_;
++		lscDy2_ = dy * dy;
 +		linePointers[2] = src;
 +		linePointers[3] = src + stride_;
 +		(this->*stats0_)(linePointers, stats_[0]);
++		dy += 2.0f;
++		lscDy2_ = dy * dy;
 +		linePointers[2] = src + stride_ * 2;
 +		linePointers[3] = src + stride_ * 3;
 +		(this->*stats2_)(linePointers, stats_[0]);
